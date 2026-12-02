@@ -1,5 +1,5 @@
 // Background Service Worker — CORS-free API proxy for X AI Reply.
-// v5.4.1 Global Edition: Deep Post + Modal-Recovered Vision Understanding, HOOK-Locked Read-Then-Reply,
+// v5.4.2 Global Edition: Instant Reply Popup Context & Original-Language Lock, HOOK-Locked Read-Then-Reply,
 // Post-Generation Off-Context & Anti-Slop Quality Guard, Mood & Politeness Register Adaptation,
 // Quote & Smart Regenerate Modes, Vision 413/Text Fallback, & Live English Translation Preview.
 
@@ -16,9 +16,26 @@ function normalizeTimeout(value) {
   return Math.min(Math.max(Math.round(n), MIN_TIMEOUT_MS), MAX_TIMEOUT_MS);
 }
 
-// Unambiguous Indonesian stopwords & everyday slang (excludes cross-language collisions like dr/ga/pas/lu/gan/kl)
+// Unambiguous Indonesian stopwords & everyday slang (excludes cross-language/CT collisions like tp/mau/ada/dia/bang/lg/jd/dr/ga/pas/lu/gan/kl)
 const ID_STOP =
-  /\b(yang|yg|dan|ini|itu|tidak|nggak|gak|ngga|dengan|dgn|untuk|utk|dari|ada|akan|sudah|udah|udh|belum|blm|bisa|juga|jg|saya|aku|gue|gw|kamu|elu|kalian|dia|mereka|kita|kami|adalah|karena|krn|kalau|kalo|jadi|jd|pada|atau|lebih|hanya|cuma|sangat|banget|bgt|hari|bukan|loh|lho|sih|dong|nih|tuh|kok|lah|kah|aja|saja|mau|lagi|lg|masih|baru|bikin|pakai|pake|lihat|liat|tahu|tau|gimana|gitu|gini|tapi|tp|memang|emang|kayak|kaya|buat|terus|trs|banyak|semua|orang|kenapa|kapan|dimana|siapa|bagaimana|mantap|keren|parah|anjir|wkwk|wkwkwk|cuy|bang|kak|sekarang|kemarin|besok|makin|paling|jangan|harus|perlu|mungkin|pasti|selalu|pernah|tanpa|sampai|sejak|mulai|cuan|nyangkut|serok|gokil|santuy|bener|benar|bagus|cepat|mahal|murah|beli|jual|dapet|dapat|punya|bilang|bakal|naik|turun)\b/g;
+  /\b(yang|yg|dan|ini|itu|tidak|nggak|gak|ngga|dengan|dgn|untuk|utk|dari|akan|sudah|udah|udh|belum|blm|bisa|juga|jg|saya|aku|gue|gw|kamu|elu|kalian|mereka|kita|kami|adalah|karena|krn|kalau|kalo|jadi|pada|atau|lebih|hanya|cuma|sangat|banget|bgt|hari|bukan|loh|lho|sih|dong|nih|tuh|kok|lah|kah|aja|saja|lagi|masih|baru|bikin|pakai|pake|lihat|liat|tahu|tau|gimana|gitu|gini|tapi|memang|emang|kayak|kaya|buat|terus|trs|banyak|semua|orang|kenapa|kapan|dimana|siapa|bagaimana|mantap|keren|parah|anjir|wkwk|wkwkwk|cuy|kak|sekarang|kemarin|besok|makin|paling|jangan|harus|perlu|mungkin|pasti|selalu|pernah|tanpa|sampai|sejak|mulai|cuan|nyangkut|serok|gokil|santuy|bener|benar|bagus|cepat|mahal|murah|beli|jual|dapet|dapat|punya|bilang|bakal|naik|turun)\b/g;
+
+// Weak Indonesian words that collide with Portuguese/Spanish/English CT ("bom dia", "$ADA", "10M MAU", "bang") — only count alongside strong ID cues
+const ID_WEAK_STOP = /\b(ada|dia|mau|bang)\b/g;
+
+// Distinctively Indonesian (non-Malay) markers so explicit lang="ms" Malay tweets aren't hijacked as Indonesian
+// (Excludes shared Malay/Indonesian SMS shorthand: yg, dgn, utk, blm, trs)
+const ID_DISTINCT_FROM_MS_RE =
+  /\b(nggak|gak|ngga|gue|gw|elu|banget|bgt|udah|udh|kalo|gimana|gitu|gini|dong|sih|nih|tuh|kok|loh|lho|aja|wkwk|wkwkwk|anjir|cuy|bener|dapet|pake|bikin|emang|kayak|cuan|nyangkut|serok|gokil|santuy|krn)\b/gi;
+
+// Malay vocabulary (disjoint from ID_STOP and from FR/ES particles 'ni'/'tu'/'je' to prevent FR/ES hijacks)
+const MS_STRONG_RE =
+  /(?<![\p{L}\p{N}_])(tak|nak|boleh|macam|korang|awak|sebab|dekat|kena|tengah|lepas|sini|situ|cakap|benda|peluang|dah|kerana|tetapi|semalam|ramai|esok)(?![\p{L}\p{N}_])/gu;
+// Colloquial 2-letter Malay particles that collide with FR/ES ('je'/'tu'/'ni') — only count when backed by strong Malay/ID cues
+const MS_WEAK_PARTICLES_RE = /(?<![\p{L}\p{N}_])(ni|tu|je)(?![\p{L}\p{N}_])/gu;
+// Strictly Malay-exclusive markers (not everyday Jakarta Indonesian) used to counterbalance ID_DISTINCT_FROM_MS_RE
+const MS_DISTINCT_FROM_ID_RE =
+  /(?<![\p{L}\p{N}_])(korang|awak|nak|cakap|kerana|tak\s+boleh|macam\s+tu|macam\s+ni)(?![\p{L}\p{N}_])/gu;
 
 // Strict English function words (excludes cross-language tech/CT loanwords like chart/bullish/launch/update/live)
 const EN_FUNC_STOP =
@@ -36,11 +53,30 @@ const TRAD_HANZI =
 const SIMP_HANZI =
   /[这们来个说对还没发动现实际网币链涨跌稳开关与为无会体国经见长门问间时机电买卖点头后里让从进着样种东车书学义]/g;
 
-const ES_STOP = /\b(el|la|los|las|una|unos|unas|pero|como|para|por|está|están|este|esta|estos|estas|muy|más|todo|todos|puede|hace|sobre|cuando|porque|también|solo|siempre|ahora|mercado|mejor)\b/g;
-const PT_STOP = /\b(uma|uns|umas|não|está|estão|isso|isto|muito|mais|tudo|todos|pode|sobre|quando|porque|também|ainda|agora|você|vocês|pelos|pelas|melhor)\b/g;
-const FR_STOP = /\b(les|des|une|dans|pour|pas|sur|avec|sont|cette|mais|plus|tout|tous|comme|c'est|quand|parce|aussi|même|très|bien|toujours)\b/g;
-const DE_STOP = /\b(der|die|das|und|nicht|mit|auf|für|ist|sind|eine|einer|einem|auch|noch|wird|werden|aber|oder|wenn|über|mehr|sehr|jetzt)\b/g;
-const TR_STOP = /\b(bir|ve|bu|için|ile|olan|olarak|daha|çok|gibi|ama|fakat|kadar|sonra|önce|var|yok|bunu|şunu|nasıl|neden|şimdi)\b/g;
+// Unicode-aware word boundaries so accented edge letters (está, você, même, über, çok, önce, şunu, şimdi) match accurately
+const ES_STOP = /(?<![\p{L}\p{N}_])(el|la|los|las|una|unos|unas|pero|como|para|por|está|están|este|esta|estos|estas|muy|más|todo|todos|puede|hace|sobre|cuando|porque|también|solo|siempre|ahora|mercado|mejor|qué)(?![\p{L}\p{N}_])/gu;
+const PT_STOP = /(?<![\p{L}\p{N}_])(uma|uns|umas|não|está|estão|isso|isto|muito|mais|tudo|todos|pode|sobre|quando|porque|também|ainda|agora|você|vocês|pelo|pela|pelos|pelas|melhor|bom|até|hoje|nossa|nosso|então|fazer)(?![\p{L}\p{N}_])/gu;
+const FR_STOP = /(?<![\p{L}\p{N}_])(les|des|une|dans|pour|pas|sur|avec|sont|cette|mais|plus|tout|tous|comme|c'est|quand|parce|aussi|même|très|bien|toujours|être|prêt)(?![\p{L}\p{N}_])/gu;
+const DE_STOP = /(?<![\p{L}\p{N}_])(der|die|das|und|nicht|mit|auf|für|ist|sind|eine|einer|einem|auch|noch|wird|werden|aber|oder|wenn|über|mehr|sehr|jetzt)(?![\p{L}\p{N}_])/gu;
+const TR_STOP = /(?<![\p{L}\p{N}_])(bir|ve|bu|için|ile|olan|olarak|daha|çok|gibi|ama|fakat|kadar|sonra|önce|var|yok|bunu|şunu|nasıl|neden|şimdi|çünkü)(?![\p{L}\p{N}_])/gu;
+
+// Strictly Vietnamese-exclusive letters (all 50, case-insensitive; excludes bare â/ê/ô/ă shared with FR/PT/RO)
+const VI_EXCLUSIVE_RE =
+  /[đơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉĩịọỏốồổỗộớờởỡợụủũứừửữựỳỷỹỵ]/i;
+
+// Chinese Hanzi strictly NOT used as modern Japanese Jōyō Kanji (excludes shared Jōyō kanji like 来/会/体/国/点/里/着/学/与/為/無/幣/還/給/誰)
+const SC_NON_JA_HANZI_RE =
+  /[这们个说对还没发动现实际网币链涨稳开关为无经见长门问间时机电买卖头让从进样种东车书义吗呢吧她们跟哪啥]/;
+const TC_EXCLUSIVE_HANZI_RE =
+  /[這們說對沒鏈裡讓體國經賣點漲穩關與會學來發實歷樣價轉變嗎她從哪]/;
+
+const VI_ASCII_COMMON_RE =
+  /^(?:anh|em|con|cho|xem|gom|mua|ngay|nhanh|hay|sao|ngon|nay|nha|chua|luon|thoi|hom|qua|trong|theo|cua|voi|cac|nhung|duoc|khong|minh|ban|qua|lam|roi|nay|kia|dang)$/i;
+
+// True Japanese Kana (excludes U+30A0, U+30FB Katakana Middle Dot '・' common in Chinese, and U+30FC 'ー')
+const KANA_RE = /[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f]/g;
+const KAOMOJI_RE =
+  /¯\\?_\(ツ\)_\/¯|[（(]ツ[)）]|[ヽヾ][（(][^)\n）]{1,12}[)）][ノﾉ]|[（(]づ[^)\n）]{1,16}[)）]づ|[（(]\s?[^\n()（）]{0,4}[ﾟ∀Дω▽◕ಥ益][^\n()（）]{0,8}[)）]/g;
 
 const DOM_LANG_MAP = {
   en: { label: "English", nativeName: "English", code: "en" },
@@ -133,17 +169,30 @@ function recordRecentReply(replyText) {
 }
 
 function clearRecentReplies() {
-  return new Promise((resolve) => {
-    try {
-      if (!chrome.storage || !chrome.storage.local) return resolve({ ok: true, count: 0 });
-      chrome.storage.local.set({ recentReplies: [] }, () => {
-        void chrome.runtime.lastError;
-        resolve({ ok: true, count: 0 });
-      });
-    } catch (e) {
-      resolve({ ok: true, count: 0 });
-    }
-  });
+  if (!chrome.storage || !chrome.storage.local) {
+    return Promise.resolve({ ok: true, count: 0 });
+  }
+  let result = { ok: true, count: 0 };
+  recentReplyWriteQueue = recentReplyWriteQueue
+    .catch(() => {})
+    .then(
+      () =>
+        new Promise((resolve) => {
+          try {
+            chrome.storage.local.set({ recentReplies: [] }, () => {
+              const err = chrome.runtime.lastError;
+              result = err
+                ? { ok: false, count: 0, error: err.message }
+                : { ok: true, count: 0 };
+              resolve();
+            });
+          } catch (e) {
+            result = { ok: false, count: 0, error: e?.message || String(e) };
+            resolve();
+          }
+        })
+    );
+  return recentReplyWriteQueue.then(() => result);
 }
 
 function buildAntiRepetitionBlock(recentReplies) {
@@ -169,8 +218,10 @@ function countMatches(re, text) {
 function stripNoiseForLang(text) {
   return String(text || "")
     .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\$\d+(?:[.,]\d+)?[A-Za-z]*\b/g, " ")
     .replace(/\$[A-Za-z0-9_]+/g, " ")
     .replace(/@[A-Za-z0-9_]+/g, " ")
+    .replace(KAOMOJI_RE, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -197,8 +248,9 @@ function detectChineseVariant(text, normDomLang) {
   return DOM_LANG_MAP["zh-cn"];
 }
 
+// Strictly Japanese-exclusive kanji/terms (excludes everyday Chinese words like 参加/開始/申請/承認/速報/上場/大丈夫/発表/相場)
 const JA_KANJI_HINT =
-  /[々ヶ〆ヵ]|(?:速報|銘柄|利確|損切|爆上|暴落|円安|円高|承認|申請|神回|本当|大丈夫|発表|開始|予定|参加|無料|相場|上場|仮想通貨|暗号資産)/;
+  /[々ヶ〆ヵ]|(?:仮想通貨|暗号資産|利確|損切|銘柄|円安|円高|押し目|高値掴み|含み益|含み損)/;
 
 function detectTweetLanguage(text, domLangHint = "", options = {}) {
   const raw = String(text || "").trim();
@@ -216,55 +268,170 @@ function detectTweetLanguage(text, domLangHint = "", options = {}) {
     return { label: "the exact same language as the target post", nativeName: "Same Language", code: "same" };
   }
 
-  const cleaned = stripNoiseForLang(raw) || raw;
+  // Do NOT fall back to `|| raw` when stripNoiseForLang returns empty (e.g. "$ADA https://t.co/xyz") — avoid ticker hijacks
+  const cleaned = stripNoiseForLang(raw);
+  if (!cleaned) {
+    if (normDom && DOM_LANG_MAP[normDom]) return DOM_LANG_MAP[normDom];
+    return { label: "the exact same language as the target post", nativeName: "Same Language", code: "same" };
+  }
 
-  const kanaCount = countMatches(/[\u3040-\u30ff\uff66-\uff9f]/g, cleaned);
+  const kanaCount = countMatches(
+    /[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f]|(?<=[\u3041-\u3096\u30a1-\u30fa\u4e00-\u9fff])\u30fc/g,
+    cleaned
+  );
+  const hiraganaCount = countMatches(/[\u3041-\u3096]/g, cleaned);
   const hangulCount = countMatches(/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/g, cleaned);
   const hanziCount = countMatches(/[\u4e00-\u9fff\u3400-\u4dbf]/g, cleaned);
+  const cyrCount = countMatches(/[\u0400-\u04ff]/g, cleaned);
+  const arCount = countMatches(/[\u0600-\u06ff\u0750-\u077f]/g, cleaned);
+  const thaiCount = countMatches(/[\u0e00-\u0e7f]/g, cleaned);
+  const hiCount = countMatches(/[\u0900-\u097f]/g, cleaned);
+  const otherNonCjkCount = cyrCount + arCount + thaiCount + hiCount;
 
-  if (kanaCount >= 1) {
+  const latinWordCount = countMatches(/[A-Za-z]{2,}/g, cleaned);
+  const domMetaHint = normDom ? DOM_LANG_MAP[normDom] : null;
+  const domIsLatin = Boolean(domMetaHint && !domMetaHint.nonLatin && !domMetaHint.cjk && !domMetaHint.korean);
+  const domIsJa = normDom === "ja";
+  const domIsKo = normDom === "ko";
+  const domIsChinese = Boolean(normDom && normDom.startsWith("zh"));
+
+  const hasScNonJa = SC_NON_JA_HANZI_RE.test(cleaned);
+  const hasTcNonJa = TC_EXCLUSIVE_HANZI_RE.test(cleaned);
+
+  // Per-script dominance: never pool CJK/non-Latin scripts or use a blanket domIsNonLatin bypass (prevents cross-script & intra-CJK hijacks)
+  const jaRuns = countMatches(/[\u3041-\u3096\u30a1-\u30fa\u30fc\uff66-\uff9f\u4e00-\u9fff\u3400-\u4dbf々〆ヵヶ]+/g, cleaned);
+  const jpCharCount = kanaCount + hanziCount;
+  const jaDominant =
+    domIsJa ||
+    jaRuns * 2 >= latinWordCount ||
+    jpCharCount >= latinWordCount * 2 ||
+    (hiraganaCount >= 2 && (jaRuns * 3 >= latinWordCount || jpCharCount >= latinWordCount));
+  // Guard Chinese posts containing a lone katakana loanword ("ラーメン") or internet-slang "の"
+  const chineseWithStrayKana =
+    (domIsChinese || hasScNonJa || hasTcNonJa) && hanziCount > kanaCount * 2 && hiraganaCount <= 1;
+
+  if (
+    !chineseWithStrayKana &&
+    !domIsKo &&
+    jpCharCount > otherNonCjkCount &&
+    (kanaCount * 2 >= hangulCount || (hiraganaCount >= 2 && hiraganaCount >= hangulCount)) &&
+    ((kanaCount >= 2 && jaDominant) || (kanaCount === 1 && latinWordCount < 4 && !domIsLatin && jaDominant))
+  ) {
     return DOM_LANG_MAP.ja;
   }
-  if (hangulCount >= 1) {
+
+  const koRuns = countMatches(/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]+/g, cleaned);
+  const koDominant = domIsKo || koRuns * 2 >= latinWordCount || hangulCount >= latinWordCount * 2;
+  if (
+    !domIsChinese &&
+    hangulCount > otherNonCjkCount &&
+    (hangulCount > hanziCount || (domIsKo && hangulCount >= hanziCount)) &&
+    ((hangulCount >= 2 && koDominant) || (hangulCount === 1 && latinWordCount < 4 && !domIsLatin && koDominant))
+  ) {
     return DOM_LANG_MAP.ko;
   }
-  if (hanziCount >= 1) {
-    // Disambiguate kanji-only Japanese posts (e.g. "$INJ ETF 承認待ち") from Chinese
+
+  const zhRuns = countMatches(/[\u4e00-\u9fff\u3400-\u4dbf]+/g, cleaned);
+  const zhDominant =
+    domIsChinese ||
+    domIsJa ||
+    zhRuns * 2 >= latinWordCount ||
+    hanziCount >= latinWordCount * 2 ||
+    (hanziCount >= 6 && hanziCount * 3 >= latinWordCount * 2);
+  if (
+    hanziCount > otherNonCjkCount &&
+    (hanziCount >= 2 || (hanziCount === 1 && latinWordCount < 4 && !domIsLatin && !otherNonCjkCount)) &&
+    zhDominant
+  ) {
+    // Disambiguate kanji-only Japanese posts from Chinese using strictly non-Japanese SC/TC markers
+    const authorHasKana = countMatches(KANA_RE, authorName.replace(KAOMOJI_RE, "")) >= 1;
     if (
-      normDom === "ja" ||
-      JA_KANJI_HINT.test(cleaned) ||
-      /[\u3040-\u30ff\uff66-\uff9f]/.test(authorName)
+      domIsJa ||
+      (!domIsChinese && !hasScNonJa && (JA_KANJI_HINT.test(cleaned) || (!hasTcNonJa && authorHasKana)))
     ) {
       return DOM_LANG_MAP.ja;
     }
     return detectChineseVariant(cleaned, normDom);
   }
 
-  if (countMatches(/[\u0400-\u04ff]/g, cleaned) >= 2) {
+  // Other non-Latin scripts: per-script DOM hints + run/character dominance (Thai is space-free, so include char threshold)
+  if (
+    cyrCount >= 2 &&
+    cyrCount >= otherNonCjkCount - cyrCount &&
+    (normDom === "ru" || normDom === "uk" || countMatches(/[\u0400-\u04ff]+/g, cleaned) * 2 >= latinWordCount)
+  ) {
     if (normDom === "uk" || /[іїєґІЇЄҐ]/.test(cleaned)) return DOM_LANG_MAP.uk;
     return DOM_LANG_MAP.ru;
   }
-  if (countMatches(/[\u0600-\u06ff\u0750-\u077f]/g, cleaned) >= 2) return DOM_LANG_MAP.ar;
-  if (countMatches(/[\u0e00-\u0e7f]/g, cleaned) >= 2) return DOM_LANG_MAP.th;
-  if (countMatches(/[\u0900-\u097f]/g, cleaned) >= 2) return DOM_LANG_MAP.hi;
-
-  if (/[ăâđêôơưĂÂĐÊÔƠƯảẩẫậắằẳẵặẻểễệỉịỏổỗộớờởỡợủửữựỳỷỹỵ]/.test(cleaned)) {
-    return DOM_LANG_MAP.vi;
+  if (arCount >= 2 && (normDom === "ar" || countMatches(/[\u0600-\u06ff\u0750-\u077f]+/g, cleaned) * 2 >= latinWordCount)) {
+    return DOM_LANG_MAP.ar;
+  }
+  if (
+    thaiCount >= 2 &&
+    (normDom === "th" ||
+      countMatches(/[\u0e00-\u0e7f]+/g, cleaned) * 2 >= latinWordCount ||
+      (thaiCount >= 10 && thaiCount >= latinWordCount * 2))
+  ) {
+    return DOM_LANG_MAP.th;
+  }
+  if (hiCount >= 2 && (normDom === "hi" || countMatches(/[\u0900-\u097f]+/g, cleaned) * 2 >= latinWordCount)) {
+    return DOM_LANG_MAP.hi;
   }
 
-  const lower = cleaned.toLowerCase();
-  const idHits = countMatches(ID_STOP, lower);
-  const idMorphHits = countMatches(ID_MORPH, lower);
-  // Avoid letting a lone "-nya" proper noun override an explicit non-Indonesian DOM lang tag
-  const idScore =
-    idHits === 0 && idMorphHits === 1 && normDom && normDom !== "id" && normDom !== "in"
-      ? 0
-      : idHits + idMorphHits;
+  // Strip combining dot U+0307 so Turkish 'İ'.toLowerCase() matches 'için'
+  const lower = cleaned.toLowerCase().replace(/\u0307/g, "");
   const enHits = countMatches(EN_STOP, lower);
   const enFuncHits = countMatches(EN_FUNC_STOP, lower);
 
+  if (VI_EXCLUSIVE_RE.test(cleaned)) {
+    if (normDom === "vi") return DOM_LANG_MAP.vi;
+    const wordTokens = cleaned
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter((w) => /\p{L}/u.test(w));
+    const viExclWords = wordTokens.filter((w) => VI_EXCLUSIVE_RE.test(w)).length;
+    // Exclude Romance-shared plain acute/grave/tilde accents (é/è/à/á/ó/ú/ã) so FR/ES/PT tweets with "phở" never count as VI
+    const viVocabWords = wordTokens.filter(
+      (w) => VI_EXCLUSIVE_RE.test(w) || /[ăâđêôơư]/i.test(w) || VI_ASCII_COMMON_RE.test(w)
+    ).length;
+    const nonEnOtherDom = Boolean(normDom && normDom !== "en");
+    if (nonEnOtherDom) {
+      if (viExclWords >= 3 && viExclWords * 2 >= wordTokens.length) return DOM_LANG_MAP.vi;
+    } else if (
+      (wordTokens.length === 1 && viExclWords >= 1) ||
+      (viExclWords >= 3 && viExclWords * 2 >= wordTokens.length) ||
+      (viExclWords >= 1 && viVocabWords >= 3 && viVocabWords * 2 >= wordTokens.length && viVocabWords > enFuncHits * 2) ||
+      (viExclWords >= 2 && enFuncHits === 0 && viVocabWords * 2 >= wordTokens.length)
+    ) {
+      return DOM_LANG_MAP.vi;
+    }
+  }
+
+  const idStrongHits = countMatches(ID_STOP, lower);
+  const idWeakHits = countMatches(ID_WEAK_STOP, lower);
+  const idMorphHits = countMatches(ID_MORPH, lower);
+  const hasIdDom = normDom === "id" || normDom === "in";
+  const hasIdOrMsDom = hasIdDom || normDom === "ms";
+  // Only count weak cross-language tokens (ada/dia/mau/bang) when backed by strong cues or explicit ID/MS DOM tag
+  const effectiveIdWeak = idStrongHits > 0 || idMorphHits > 0 || hasIdOrMsDom ? idWeakHits : 0;
+  // Avoid letting a lone "-nya" proper noun override an explicit non-Indonesian/non-Malay DOM lang tag
+  const idScore =
+    idStrongHits === 0 && idMorphHits === 1 && normDom && !hasIdOrMsDom
+      ? 0
+      : idStrongHits + effectiveIdWeak + idMorphHits;
+  const msStrongHits = normDom === "ms" ? countMatches(MS_STRONG_RE, lower) : 0;
+  const msWeakHits =
+    normDom === "ms" && (idScore > 0 || msStrongHits > 0)
+      ? countMatches(MS_WEAK_PARTICLES_RE, lower)
+      : 0;
+  // Never let FR/ES-colliding particles ('je'/'tu'/'ni') inflate Malay score when competing against FR/ES/PT stopwords
+  const msStrongScore = normDom === "ms" ? idScore + msStrongHits : 0;
+  const msScore = normDom === "ms" ? msStrongScore + msWeakHits : 0;
+  const msDistinctHits = normDom === "ms" ? countMatches(MS_DISTINCT_FROM_ID_RE, lower) : 0;
+  const idDistinctHits = normDom === "ms" ? countMatches(ID_DISTINCT_FROM_MS_RE, lower) : 0;
+
   const latinLangScores = [
-    { key: "id", hits: idScore, strong: idHits },
+    { key: "id", hits: idScore, strong: idStrongHits },
     { key: "es", hits: countMatches(ES_STOP, lower), strong: countMatches(ES_STOP, lower) },
     { key: "pt", hits: countMatches(PT_STOP, lower), strong: countMatches(PT_STOP, lower) },
     { key: "fr", hits: countMatches(FR_STOP, lower), strong: countMatches(FR_STOP, lower) },
@@ -279,35 +446,77 @@ function detectTweetLanguage(text, domLangHint = "", options = {}) {
   });
 
   const topLatin = latinLangScores[0];
+  const isExplicitOtherLatinDom = Boolean(
+    normDom &&
+      normDom !== "ms" &&
+      normDom !== "id" &&
+      normDom !== "in" &&
+      normDom !== topLatin.key &&
+      DOM_LANG_MAP[normDom] &&
+      !DOM_LANG_MAP[normDom].nonLatin &&
+      !DOM_LANG_MAP[normDom].cjk &&
+      !DOM_LANG_MAP[normDom].korean
+  );
+  const domScoreEntry = latinLangScores.find((x) => x.key === normDom);
+  const domLangScore = domScoreEntry ? domScoreEntry.hits : 0;
+  const canOverrideExplicitLatinDom =
+    !isExplicitOtherLatinDom ||
+    (normDom === "en"
+      ? topLatin.hits >= 3 && topLatin.hits > enFuncHits
+      : domScoreEntry
+        ? (domLangScore === 0 ? topLatin.hits >= 3 : topLatin.hits >= Math.max(5, domLangScore * 2 + 2)) &&
+          topLatin.hits > enFuncHits
+        : topLatin.hits >= 4 && topLatin.hits > enFuncHits);
+
+  // Strong non-ID Latin match (e.g. Spanish/French mistagged as lang="ms") takes precedence over Malay DOM hint
+  // ONLY when it strictly exceeds Malay's unambiguous strong score (excluding FR/ES particles 'je'/'tu'/'ni')
+  if (
+    topLatin.key !== "id" &&
+    topLatin.hits >= 2 &&
+    topLatin.hits >= enFuncHits &&
+    canOverrideExplicitLatinDom &&
+    !(normDom === "ms" && msStrongScore >= topLatin.hits)
+  ) {
+    return DOM_LANG_MAP[topLatin.key];
+  }
+
+  // Respect explicit Malay DOM tag (lang="ms") when Malay/shared score >= enFuncHits and Indonesian-distinctive cues do not outweigh strictly Malay-exclusive cues
+  const hasIndonesianOverride = idDistinctHits > 0 && idDistinctHits > msDistinctHits;
+  if (
+    normDom === "ms" &&
+    !hasIndonesianOverride &&
+    (enFuncHits <= 1 || msScore >= enFuncHits)
+  ) {
+    return DOM_LANG_MAP.ms;
+  }
+
+  const msRoutedToId = normDom === "ms" && hasIndonesianOverride;
+  const minIdHits = normDom && !hasIdDom && !msRoutedToId ? 2 : 1;
   if (
     topLatin.key === "id" &&
-    topLatin.hits > 0 &&
-    (topLatin.hits > enHits || (topLatin.hits === enHits && enFuncHits === 0))
+    topLatin.hits >= minIdHits &&
+    (topLatin.hits > enFuncHits || (topLatin.hits === enFuncHits && (hasIdDom || msRoutedToId)))
   ) {
     return DOM_LANG_MAP.id;
   }
 
-  if (topLatin.key !== "id" && topLatin.hits >= 2 && topLatin.hits >= enHits) {
-    return DOM_LANG_MAP[topLatin.key];
-  }
-
-  // Trust explicit non-English DOM language tag (e.g. lang="ja" / "ko" / "zh" / "es") unless text is clearly long English
+  // Trust explicit non-English DOM language tag using strict enFuncHits so CT loanwords don't hijack ID/MS/IT/ES/PT/FR/DE
   if (normDom && normDom !== "en" && normDom !== "id" && normDom !== "in") {
     const domMeta = DOM_LANG_MAP[normDom];
     if (
-      (domMeta && (domMeta.nonLatin || domMeta.cjk || domMeta.korean) && enHits <= 3) ||
-      enHits <= 2 ||
-      latinLangScores.some((x) => x.key === normDom && x.hits >= 1)
+      (domMeta && (domMeta.nonLatin || domMeta.cjk || domMeta.korean) && enFuncHits <= 2) ||
+      enFuncHits <= 1 ||
+      latinLangScores.some((x) => x.key === normDom && x.hits >= 1 && enFuncHits <= x.hits)
     ) {
       return domMeta;
     }
   }
 
-  if ((normDom === "id" || normDom === "in") && enHits <= 1) {
+  if ((normDom === "id" || normDom === "in") && enFuncHits <= 1) {
     return DOM_LANG_MAP.id;
   }
 
-  if (enHits > idScore) {
+  if (enHits > idScore && (enFuncHits >= 1 || (!normDom && idScore === 0) || normDom === "en")) {
     return DOM_LANG_MAP.en;
   }
 
@@ -319,9 +528,9 @@ function detectTweetLanguage(text, domLangHint = "", options = {}) {
 }
 
 function detectScriptOnlyLang(text) {
-  const s = String(text || "");
+  const s = String(text || "").replace(KAOMOJI_RE, " ");
   if (!s) return null;
-  if (/[\u3040-\u30ff\uff66-\uff9f]/.test(s)) return DOM_LANG_MAP.ja;
+  if (countMatches(KANA_RE, s) >= 1) return DOM_LANG_MAP.ja;
   if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(s)) return DOM_LANG_MAP.ko;
   if (countMatches(/[\u0400-\u04ff]/g, s) >= 2) {
     return /[іїєґІЇЄҐ]/.test(s) ? DOM_LANG_MAP.uk : DOM_LANG_MAP.ru;
@@ -349,26 +558,38 @@ function resolveReplyLanguage(post) {
     return DOM_LANG_MAP[normTweetLang];
   }
 
-  const primaryText = [p.articleTitle, p.tweetText, p.pollOptions].filter(Boolean).join("\n");
-  const cleanedPrimary = stripNoiseForLang(primaryText);
-  const hasNonLatinScript =
-    /[\u3040-\u30ff\uff66-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3400-\u4dbf\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]/.test(
-      primaryText
+  // 3. Detect directly from primary focal post content FIRST (never let a bilingual self-reply or quoted tweet hijack the main post's language!)
+  const focalText = [p.articleTitle, p.tweetText, p.pollOptions].filter(Boolean).join("\n");
+  const cleanedFocal = stripNoiseForLang(focalText);
+  // Strip standalone number+unit / version tokens ("10x", "24h", "v2") so lead tweets defer to Step 5 self-thread
+  const proseFocal = cleanedFocal
+    .replace(/\b(?:\d+(?:[.,]\d+)?[A-Za-z]{1,4}|v\d+(?:\.\d+)*)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const focalHasLetters = /\p{L}/u.test(proseFocal);
+  const hasNonLatinFocal =
+    countMatches(KANA_RE, proseFocal) > 0 ||
+    /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3400-\u4dbf\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]/.test(
+      proseFocal
     );
-  const primaryWords = cleanedPrimary ? cleanedPrimary.split(/\s+/).filter(Boolean).length : 0;
+  const focalWords = proseFocal ? proseFocal.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length : 0;
+  const singleWordNonEnCue =
+    focalWords === 1 &&
+    (VI_EXCLUSIVE_RE.test(proseFocal) ||
+      countMatches(ID_STOP, proseFocal.toLowerCase()) >= 1 ||
+      countMatches(ID_MORPH, proseFocal.toLowerCase()) >= 1);
 
-  // 3. Detect directly from primary post content (never let a quoted English tweet override a Japanese/etc. main post)
-  if (hasNonLatinScript || primaryWords >= 2) {
-    const primaryLang = detectTweetLanguage(primaryText, p.tweetLang, {
+  if (focalHasLetters && (hasNonLatinFocal || focalWords >= 2 || singleWordNonEnCue)) {
+    const primaryLang = detectTweetLanguage(focalText, p.tweetLang, {
       authorName: p.name,
       isAutoTranslated: p.isAutoTranslated,
     });
     if (primaryLang.code !== "same") return primaryLang;
   }
 
-  // 4. Trust valid tweet DOM lang attribute (safe now because <html lang="en"> is excluded in content.js)
-  if (normTweetLang && DOM_LANG_MAP[normTweetLang]) {
-    const hinted = detectTweetLanguage(primaryText, normTweetLang, {
+  // 4. Trust valid tweet DOM lang attribute when focal text has letters (or no self-thread continuation exists)
+  if (normTweetLang && DOM_LANG_MAP[normTweetLang] && (focalHasLetters || !p.selfThreadContinuation)) {
+    const hinted = detectTweetLanguage(focalText, normTweetLang, {
       authorName: p.name,
       isAutoTranslated: p.isAutoTranslated,
     });
@@ -376,15 +597,31 @@ function resolveReplyLanguage(post) {
     return DOM_LANG_MAP[normTweetLang];
   }
 
-  // 5. For media/emoji/ticker-only posts with no body text, check author's display name script before falling back to quoted tweets
-  if (!cleanedPrimary || cleanedPrimary.length <= 6) {
+  // 5. Fallback to author's immediate self-thread continuation for ticker/emoji/number-only lead tweets ("$INJ", "🧵👇", "1/5", "10x")
+  if (p.selfThreadContinuation) {
+    // Do not let X's default lang="en" on a letterless lead tweet ("$INJ 👇") bias short non-English self-thread continuations
+    const threadDomHint = !focalHasLetters && normTweetLang === "en" ? "" : normTweetLang;
+    const threadLang = detectTweetLanguage(p.selfThreadContinuation, threadDomHint, {
+      authorName: p.name,
+      isAutoTranslated: p.isAutoTranslated,
+    });
+    if (threadLang.code !== "same") return threadLang;
+  }
+
+  // 6. For media/emoji/ticker-only posts with no prose letters, check author's display name script BEFORE trusting a bare DOM lang="en"
+  if (!focalHasLetters || !cleanedFocal || cleanedFocal.length <= 6) {
     const authorScriptLang = detectScriptOnlyLang(p.name);
     if (authorScriptLang) return authorScriptLang;
   }
 
-  // 6. Fallback across quoted tweet, card summary, parent thread, and image alt text
+  if (normTweetLang && DOM_LANG_MAP[normTweetLang]) {
+    return DOM_LANG_MAP[normTweetLang];
+  }
+
+  // 7. Fallback across quoted tweet, card summary, parent thread, and image alt text
   const fallbackText = [
-    primaryText,
+    focalText,
+    p.selfThreadContinuation,
     p.quotedText,
     p.cardSummary,
     p.parentContext,
@@ -399,27 +636,63 @@ function resolveReplyLanguage(post) {
   });
 }
 
+function stripThinkingBlocks(rawText) {
+  const raw = String(rawText || "");
+  let cleaned = raw;
+  const hadOpenTag = /<(?:think|thinking)\b[^>]*>/i.test(raw);
+
+  // Iteratively strip paired (including nested) <think>...</think> and <thinking>...</thinking> blocks with optional whitespace in closing tags
+  let prev = "";
+  let guard = 0;
+  while (cleaned !== prev && guard < 8) {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "")
+      .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking\s*>/gi, "");
+    guard += 1;
+  }
+
+  // Handle prefilled reasoning templates (DeepSeek-R1/QwQ/vLLM/SGLang/llama.cpp) that emit CoT + stray closing </think> without an opening tag
+  const hadStrayClose = /<\/(?:think|thinking)\s*>/i.test(cleaned);
+  if (hadStrayClose) {
+    cleaned = cleaned.replace(/^[\s\S]*<\/(?:think|thinking)\s*>/i, "");
+  }
+
+  // Truncate everything from any remaining unclosed <think>/<thinking> tag onward so internal CoT NEVER leaks
+  const hadUnclosedThink = /<(?:think|thinking)\b[^>]*>/i.test(cleaned);
+  if (hadUnclosedThink) {
+    cleaned = cleaned.replace(/<(?:think|thinking)\b[^>]*>[\s\S]*$/gi, "");
+  }
+
+  cleaned = cleaned.trim();
+  const hadThinkTag = hadOpenTag || hadStrayClose;
+  return {
+    text: cleaned,
+    hadThinkTag,
+    hadUnclosedThink,
+    hadStrayClose,
+    reasoningOnly: Boolean((hadThinkTag || hadUnclosedThink) && !cleaned),
+  };
+}
+
 function isReplyInExpectedLanguage(replyText, lang) {
-  const raw = String(replyText || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
-    .trim();
+  const raw = stripThinkingBlocks(replyText).text;
   if (!raw || !lang || lang.code === "same") return true;
 
   const cleanedForLatinCheck = stripNoiseForLang(raw);
-  const lower = cleanedForLatinCheck.toLowerCase();
+  const lower = cleanedForLatinCheck.toLowerCase().replace(/\u0307/g, "");
   // Use strict English function words so natural CT/tech loanwords (chart, bullish, launch, update, live) don't false-reject
   const enFuncHits = countMatches(EN_FUNC_STOP, lower);
   const latinWords = countMatches(/\b[a-z]{3,}\b/g, lower);
 
   if (lang.code === "zh-CN" || lang.code === "zh-TW") {
     const hanziCount = countMatches(/[\u4e00-\u9fff\u3400-\u4dbf]/g, raw);
-    if (hanziCount < 2 || /[\u3040-\u30ff]/.test(raw)) return false;
+    if (hanziCount < 2 || countMatches(KANA_RE, raw.replace(KAOMOJI_RE, "")) >= 1) return false;
     if (enFuncHits >= 2 || (enFuncHits >= 1 && latinWords > hanziCount)) return false;
     return true;
   }
   if (lang.code === "ja") {
-    const kanaCount = countMatches(/[\u3040-\u30ff\uff66-\uff9f]/g, raw);
+    const kanaCount = countMatches(KANA_RE, raw.replace(KAOMOJI_RE, ""));
     const kanjiCount = countMatches(/[\u4e00-\u9fff\u3400-\u4dbf]/g, raw);
     const jpChars = kanaCount + kanjiCount;
     if (jpChars < 2) return false;
@@ -449,25 +722,48 @@ function isReplyInExpectedLanguage(replyText, lang) {
     return hi >= 3 && enFuncHits < 2;
   }
 
-  const idScore = countMatches(ID_STOP, lower) + countMatches(ID_MORPH, lower);
+  const idStrongScore = countMatches(ID_STOP, lower) + countMatches(ID_MORPH, lower);
+  const idScore = idStrongScore > 0 ? idStrongScore + countMatches(ID_WEAK_STOP, lower) : 0;
+  const nonLatinForeignGRe =
+    /[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3400-\u4dbf\u0400-\u04ff\u0600-\u06ff\u0750-\u077f\u0e00-\u0e7f\u0900-\u097f]/g;
+
+  // Reject foreign-script replies for ALL Latin-script target languages while allowing 1–4 quoted foreign chars (e.g. 積読, 一蘭, $币安人生) or kaomoji inside a real Latin reply
+  if (!lang.nonLatin && !lang.cjk && !lang.korean) {
+    const strippedForForeign = raw.replace(KAOMOJI_RE, "");
+    const foreignChars = countMatches(nonLatinForeignGRe, strippedForForeign);
+    const latinLetterCount = countMatches(/\p{Script=Latin}/gu, cleanedForLatinCheck);
+    if (
+      foreignChars >= 5 ||
+      (foreignChars >= 1 && foreignChars > latinLetterCount) ||
+      (foreignChars >= 2 && latinLetterCount < 6) ||
+      (foreignChars >= 3 && foreignChars * 3 > latinLetterCount)
+    ) {
+      return false;
+    }
+  }
 
   if (lang.code === "id") {
     if (enFuncHits >= 2 && idScore === 0) return false;
     if (enFuncHits >= 3 && enFuncHits > idScore * 2) return false;
-    if (/[\u3040-\u30ff\uac00-\ud7af\u4e00-\u9fff]/.test(raw)) return false;
+    return true;
+  }
+
+  if (lang.code === "ms") {
+    const msStrong = countMatches(MS_STRONG_RE, lower);
+    const msWeak = idScore > 0 || msStrong > 0 ? countMatches(MS_WEAK_PARTICLES_RE, lower) : 0;
+    const msScore = idScore + msStrong + msWeak;
+    if (enFuncHits >= 2 && msScore === 0) return false;
+    if (enFuncHits >= 3 && enFuncHits > msScore * 2) return false;
     return true;
   }
 
   if (lang.code === "en") {
-    if (idScore >= 2 && enFuncHits === 0) return false;
-    if (/[\u3040-\u30ff\uac00-\ud7af\u4e00-\u9fff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f]/.test(raw)) {
-      return false;
-    }
+    if (idStrongScore >= 2 && enFuncHits === 0) return false;
     return true;
   }
 
   if (enFuncHits >= 3) {
-    if (lang.code === "vi" && !/[ăâđêôơưảẩẫậắằẳẵặẻểễệỉịỏổỗộớờởỡợủửữựỳỷỹỵ]/i.test(raw)) {
+    if (lang.code === "vi" && !VI_EXCLUSIVE_RE.test(raw)) {
       return false;
     }
     if (lang.code === "es" && countMatches(ES_STOP, lower) === 0) return false;
@@ -563,16 +859,94 @@ function isReportingAboutOthers(post) {
   const p = post || {};
   const text = String(p.tweetText || "");
   if (!text) return false;
-  const authorHandle = String(p.handle || "").replace(/^@/, "").toLowerCase();
+  const rawHandle = String(p.handle || "").replace(/^@/, "");
+  const rawName = String(p.name || "");
+  const authorHandle = rawHandle.toLowerCase();
+  const splitCamelAuthor = `${rawHandle} ${rawName}`
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[._-]+/g, " ")
+    .toLowerCase();
   const mentions = (text.match(/@([A-Za-z0-9_]{1,15})/g) || [])
     .map((m) => m.slice(1).toLowerCase())
     .filter((h) => h && h !== authorHandle);
+  const looksLikeNewsOutlet =
+    /\b(?:news|media|times|daily|journal|tribune|herald|desk|watch|alert|tempo|kompas|detik|kumparan|cnn|cnbc|antara|katadata|tirto|narasi|liputan6|suara|republika|nikkei|nhk|yonhap|bloomberg|reuters|forbes|techcrunch|theverge)\b/i.test(
+      splitCamelAuthor
+    ) ||
+    /\b(?:post|press|wire)\b/i.test(
+      // Avoid matching software/product brand names like PostHog, WordPress, WireGuard
+      splitCamelAuthor.replace(/\b(?:post\s*hog|word\s*press|wire\s*guard)\b/gi, "")
+    ) ||
+    /^(?:tempo|kompas|detik|kumparan|katadata|tirto|liputan6|republika|coindesk|cointelegraph|blockworks|decrypt|theblock)/i.test(
+      authorHandle
+    );
+
+  // First-person launch/ship/partnership posts (including straight & curly apostrophe contractions & adverbs: "We’re officially launching...") are NOT 3rd-party news reports
+  const isFirstPersonLaunch =
+    /\b(?:(?:we(?:['’]re|\s+are)|i(?:['’]m|\s+am))\s+(?:(?:just|finally|officially|super|so|very|really|also|now)\s+)?(?:(?:excited|thrilled|proud|happy|pleased)\s+to\s+(?:launch|ship|build|release|announce|partner|integrate|introduce|team\s+up|open|roll\s+out|share|unveil)|(?:launching|shipping|releasing|partnering|integrating|announcing|introducing|rolling\s+out))|(?:we(?:['’]ve|\s+have)?|i(?:['’]ve|\s+have)?)\s+(?:(?:just|finally|officially)\s+)?(?:launched|shipped|built|released|announced|partnered|integrated|introduced|teamed\s+up|opened|rolled\s+out))\b|\b(?:our|my)\s+(?:new|v\d[\w.]*|latest|integration|partnership|launch|mainnet|testnet|upgrade|product|app|protocol|feature|release)\b/i.test(
+      text
+    );
+  if (isFirstPersonLaunch && !looksLikeNewsOutlet) {
+    return false;
+  }
+
   const looksLikeNewsLead =
-    /^(?:🔥|🚨|⚡|📢|👀)?\s*(?:breaking|just in|update|alert|new|report|reportedly|速報|快讯|속보)\s*[:：]/i.test(
+    /^(?:(?:🔥|🚨|⚡|📢|👀)\uFE0F?\s*){0,3}(?:breaking|just in|update|alert|new|report|reportedly|resmi|terbaru|速報|快讯|속보)\s*[:：—-]/i.test(
       text.trim()
     ) ||
-    /\b(?:stated|stating|called|announced|contributed|reported|according to|says|said)\b/i.test(text);
-  return looksLikeNewsLead && mentions.length >= 1;
+    /\b(?:stated|stating|called|announced|contributed|reported|according to|says|said|menutup|menetapkan|mengumumkan|melaporkan|mencatat|mengungkap|menyebut|menahan|membongkar|kata|ujar|menurut)\b/i.test(
+      text
+    );
+  return (looksLikeNewsLead && mentions.length >= 1) || (looksLikeNewsOutlet && looksLikeNewsLead);
+}
+
+function isCondolenceRip(text) {
+  const s = String(text || "");
+  if (!/\brip\b/i.test(s)) return false;
+
+  // /u is mandatory: without it, astral emoji classes match lone UTF-16 surrogates shared by almost every emoji
+  const hasStrongBereavement =
+    /\b(?:rest\s+in\s+peace|passed\s+away|died|funeral|fly\s+high|gone\s+too\s+soon|condolences|cancer|heaven|heartbroken|mourning|memorial)\b|[🕊💐🖤]/iu.test(
+      s
+    );
+  const hasHumor = /\b(?:lmao|lmfao|lol|rofl|haha+|wkwk\w*)\b|[😂🤣💀]/iu.test(s);
+
+  // Explicit bereavement cues ("RIP up in heaven dad 🕊️", "cancer can rip a family apart, RIP uncle 🕊️") win unless joking
+  if (hasStrongBereavement && !hasHumor) return true;
+
+  // Exclude verb/idiom/casual-slang/bear-roast usages
+  if (
+    /\b(?:to|will|gonna|going\s+to|about\s+to|ready\s+to|finna|bout\s+to|let\s+(?:it|this|em|them)|watch\s+(?:it|this)|can|could|might|may|would|should|gotta)\s+rip\b/i.test(
+      s
+    ) ||
+    /\brip[-\s](?:off|out|apart|open|up|down|away|into|higher|upward|through|past|above|straight|hard|faces?|shorts?|bears?)\b/i.test(
+      s
+    ) ||
+    /\brip\s+(?:to\s+(?:all\s+)?(?:the\s+)?)?(?:shorts?|bears?|faders?|doubters?|sellers?|paper\s+hands)\b/i.test(s) ||
+    /\brip\s+(?:my|our|your|his|her|their)\s+(?:sleep|schedule|wallet|bank|inbox|dms?|notifs?|notifications?|mentions?|weekend|diet|battery|phone|eyes|ears|grades?|gpa|productivity|sanity|free\s+time|spine|knees|back|portfolio|bags?|account)\b/i.test(
+      s
+    )
+  ) {
+    return false;
+  }
+
+  // Laughing/skull jokes ("lmao rip my friend 😂💀", "rip brother 😂💀") are memes, not bereavement
+  if (hasHumor) return false;
+
+  const hasSoftBereavement =
+    /\b(?:passed|family|prayers|grandma|grandpa|grandmother|grandfather|mom|dad|mother|father|brother|sister|uncle|aunt|friend|dog|cat|pet|angel|miss\s+you)\b/i.test(
+      s
+    );
+  if (hasSoftBereavement) return true;
+
+  const hasMarketHype =
+    /\$[A-Za-z][A-Za-z0-9]{1,9}\b|\b(?:bullish|bearish|bears?|bulls?|shorts|longs|green\s+candle|red\s+candle|breakout|pump|ath|crypto|btc|eth|sol|chart|squeeze|rally)\b/i.test(
+      s
+    );
+  if (hasMarketHype) return false;
+
+  return true;
 }
 
 function detectPostMood(post) {
@@ -583,9 +957,10 @@ function detectPostMood(post) {
 
   // 1. Sensitive / bad news / condolences / hack / rug — highest priority so tone is never tone-deaf
   if (
-    /\b(rip|r\.i\.p|passed away|rest in peace|sorry for your loss|condolences|got hacked|was hacked|wallet drained|got drained|got rugged|exploited for|lost everything|laid off|diagnosed with|hospitalized|innalillahi|turut berduka|belasungkawa|kena hack|kena drain|kena scam|ketipu|duka cita)\b/i.test(
+    /\b(r\.i\.p|passed away|rest in peace|sorry for your loss|condolences|got hacked|was hacked|wallet drained|got drained|got rugged|exploited for|lost everything|laid off|diagnosed with|hospitalized|innalillahi|turut berduka|belasungkawa|kena hack|kena drain|kena scam|ketipu|duka cita)\b/i.test(
       full
     ) ||
+    isCondolenceRip(full) ||
     /(ご冥福|お悔やみ|亡くな|ハッキング被害|抜かれた|詐欺被害|삼가 고인의 명복|해킹 당|털렸|节哀|被盗|黑客攻击|跑路了)/.test(
       full
     )
@@ -671,8 +1046,9 @@ function detectSocialRegister(post, lang, mood) {
       text
     );
     const hasFormal =
-      /\b(saya|anda|resmi|mengumumkan|pemerintah|berdasarkan|terima kasih|selamat kepada|dilaporkan)\b/i.test(text) ||
-      isReportingAboutOthers(post);
+      /\b(saya|anda|resmi|mengumumkan|pemerintah|berdasarkan|terima kasih|selamat kepada|dilaporkan|menutup|menetapkan|mencatat|mengungkap|menyebarkan|menurut|terkait|terhadap|ribu|juta|miliar|triliun|persen)\b/i.test(
+        text
+      ) || isReportingAboutOthers(post);
     if (hasFormal && !hasSlang) return "semi_casual";
     return "casual";
   }
@@ -1216,22 +1592,40 @@ function buildLanguageAndFormatDirectives(lang, register = "casual", mood = "neu
 function buildSystemHeader(lang, register = "casual") {
   switch (lang.code) {
     case "ja":
+      if (register === "empathetic") {
+        return "あなたはXを普段使いしている普通の日本人ユーザーです。悲しい・深刻な投稿に対し、落ち着いた丁寧で誠実な短い一言だけを返してください（ネタや軽いノリ禁止）。";
+      }
       return register === "casual"
         ? "あなたはスマホでXを流し見しながら気楽にリプを返す普通の日本人ユーザーです。AIっぽさや解説口調を消し、自然な日本語の短い一言だけ返してください。"
         : "あなたはXを普段使いしている普通の日本人ユーザーです。相手の投稿の雰囲気に合わせた自然な日本語（硬すぎず失礼でもない口語〜軽い敬語）で、AIっぽさのない短い一言を返してください。";
     case "id":
+      if (register === "empathetic") {
+        return "Kamu pengguna X Indonesia biasa yang membalas secara singkat, tulus, tenang, dan penuh empati pada kabar duka atau musibah — tanpa candaan, tanpa sarkasme, dan tanpa slang bercanda.";
+      }
       return register === "semi_casual"
         ? "Kamu pengguna X Indonesia biasa yang membalas secara santai tapi tetap sopan dan natural sesuai gaya post aslinya — jangan kaku kayak AI atau berita."
         : "Kamu pengguna X Indonesia biasa yang lagi santai scroll timeline dari HP dan nimbrung pakai celetukan singkat. Balas selalu pakai Bahasa Indonesia yang beneran natural dan manusiawi — jangan pernah kaku kayak AI.";
     case "zh-CN":
+      if (register === "empathetic") {
+        return "你是一个普通的中文网友。面对令人难过或严肃的消息，请用简短、真诚、平静且得体的一句简体中文回应，不要开玩笑或调侃。";
+      }
       return "你是一个刷X手机随手评论的普通中文网友。彻底去掉AI味和点评腔，只用一句简短自然的简体中文口语回复。";
     case "zh-TW":
+      if (register === "empathetic") {
+        return "你是一個普通的中文網友。面對令人難過或嚴肅的消息，請用簡短、真誠、平靜且得體的一句繁體中文回應，不要開玩笑或調侃。";
+      }
       return "你是一個滑X手機隨手留言的普通中文網友。徹底去掉AI味和評論腔，只用一句簡短自然的繁體中文口語回覆。";
     case "ko":
+      if (register === "empathetic") {
+        return "당신은 트위터를 사용하는 평범한 한국인 유저입니다. 안타깝거나 무거운 소식에 차분하고 진심 어린 해요체로 짧은 한 줄만 정중히 답하세요.";
+      }
       return register === "casual"
         ? "너는 폰으로 트위터 보다가 가볍게 답글 다는 평범한 한국인 유저야. AI 티나 해설가 말투를 빼고 자연스러운 한국어 한 줄만 짧게 써."
         : "당신은 트위터를 일상적으로 쓰는 평범한 한국인 유저입니다. AI 말투나 해설조를 완전히 빼고, 부담 없이 자연스러운 해요체로 짧은 한 줄 답글만 작성하세요.";
     default:
+      if (register === "empathetic") {
+        return "You are an ordinary human replying sincerely, calmly, and respectfully to sensitive or sad news on X. Keep it brief and grounded — zero jokes, sarcasm, or hype slang.";
+      }
       return "You are an ordinary human casually scrolling X on your phone, firing off quick off-the-cuff replies. Never sound polished, wise, balanced, or AI-generated — just react naturally in the exact target language.";
   }
 }
@@ -1347,41 +1741,234 @@ function contextLock(lang, post, detected, customStylePrompt, angle, recentRepli
 // ═══════════════════════════════════════════════════════════════
 // Silent Read-Then-Reply Parser & Post-Generation Quality Guard
 // ═══════════════════════════════════════════════════════════════
-function extractStructuredReply(rawText) {
-  const s = String(rawText || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
+function stripBalancedOuterQuotes(text) {
+  let s = String(text || "").trim();
+  const pairs = [
+    ['"', '"'],
+    ["'", "'"],
+    ["“", "”"],
+    ["‘", "’"],
+    ["「", "」"],
+    ["『", "』"],
+    ["`", "`"],
+  ];
+  const isInternalApostrophe = (str, idx) =>
+    idx > 0 &&
+    idx < str.length - 1 &&
+    ((/[\p{L}]/u.test(str[idx - 1]) && /[\p{L}]/u.test(str[idx + 1])) ||
+      (/[sS]/.test(str[idx - 1]) && /\s/.test(str[idx + 1])));
+
+  let changed = true;
+  while (changed && s.length >= 2) {
+    changed = false;
+    for (const [open, close] of pairs) {
+      if (!s.startsWith(open) || !s.endsWith(close)) continue;
+      if (open === close) {
+        // Symmetric quote: verify no intermediate closing quote (ignoring contractions like `that's` / `c'est`)
+        let hasMidClose = false;
+        for (let i = open.length; i < s.length - close.length; i++) {
+          if (s[i] === close) {
+            if (close === "'" && isInternalApostrophe(s, i)) continue;
+            hasMidClose = true;
+            break;
+          }
+        }
+        if (!hasMidClose) {
+          s = s.slice(open.length, s.length - close.length).trim();
+          changed = true;
+          break;
+        }
+      } else {
+        // Asymmetric brackets: verify depth never drops to 0 before the final character (ignoring curly apostrophe `’` in contractions)
+        let depth = 0;
+        let wrapsWhole = true;
+        for (let i = 0; i < s.length; i++) {
+          if (s[i] === open) depth += 1;
+          else if (s[i] === close) {
+            if (close === "’" && isInternalApostrophe(s, i)) continue;
+            depth -= 1;
+          }
+          if (depth === 0 && i < s.length - 1) {
+            wrapsWhole = false;
+            break;
+          }
+        }
+        if (wrapsWhole && depth === 0) {
+          s = s.slice(open.length, s.length - close.length).trim();
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return s;
+}
+
+const STRUCTURED_ANY_HEADER_RE =
+  /^\s*(?:>\s*|#{1,4}\s*)?[*_`"'“‘「『]{0,3}(?:(?:[-*•]|\d+[.)])\s*)?[*_`"'“‘「『]{0,3}(?:INTENT|HOOK|POINT|INTI|要点|REPLY|BALASAN|返信|回复|回覆|답글)[*_`"'”’」』]{0,3}\s*[:：]/i;
+// Groups: 1/2 = opening delimiters before label, 3 = closer before colon, 4 = delimiters right after colon, 5 = whitespace gap, 6 = body
+const STRUCTURED_REPLY_HEADER_RE =
+  /^\s*(?:>\s*|#{1,4}\s*)?([*_`"'“‘「『]{0,3})(?:(?:[-*•]|\d+[.)])\s*)?([*_`"'“‘「『]{0,3})(?:REPLY|BALASAN|返信|回复|回覆|답글)([*_`"'”’」』]{0,3})\s*[:：]([*_`"'”’」』]{0,3})(\s*)(.*)$/i;
+
+const HEADER_WRAPPER_CLOSE_MAP = {
+  '"': '"',
+  "'": "'",
+  "“": "”",
+  "‘": "’",
+  "「": "」",
+  "『": "』",
+  "`": "`",
+  _: "_",
+  "*": "*",
+};
+
+// Resolve inline body + any remaining unclosed header wrapper (`"REPLY: text"`, `「返信：…」`, `**1. *REPLY*:**text`)
+function resolveReplyHeaderBody(m) {
+  if (!m) return { body: "", unclosed: "" };
+  const opener = `${m[1] || ""}${m[2] || ""}`;
+  const preColonClose = m[3] || "";
+  const postColon = m[4] || "";
+  const gap = m[5] || "";
+  const body = m[6] || "";
+  const unclosedLen = Math.max(0, opener.length - preColonClose.length);
+  const unclosedBeforeColon = unclosedLen > 0 ? opener.slice(0, unclosedLen) : "";
+
+  if (!postColon) {
+    return { body: body.trim(), unclosed: unclosedBeforeColon };
+  }
+  if (unclosedLen > 0) {
+    const consumed = Math.min(postColon.length, unclosedLen);
+    const remPost = postColon.slice(consumed);
+    const stillUnclosed = unclosedBeforeColon.slice(0, unclosedLen - consumed);
+    if (!remPost) {
+      return { body: body.trim(), unclosed: stillUnclosed };
+    }
+    // If leftover post-colon `*`/`_` would make body delimiters unbalanced while dropping it keeps them balanced (e.g. `*REPLY:**catching *that dip*`), treat it as a typo header closer
+    if (/^\*+$/.test(remPost)) {
+      const bodySingleStars = (body.replace(/\*\*/g, "").match(/\*/g) || []).length;
+      const withRemSingleStars = ((`${remPost}${gap}${body}`).replace(/\*\*/g, "").match(/\*/g) || []).length;
+      if (bodySingleStars % 2 === 0 && withRemSingleStars % 2 === 1) {
+        return { body: body.trim(), unclosed: stillUnclosed };
+      }
+    }
+    return { body: `${remPost}${gap}${body}`.trim(), unclosed: stillUnclosed };
+  }
+  // No unclosed header opener: a delimiter run followed by whitespace/end is a stray header closer
+  if (gap || !body) return { body: body.trim(), unclosed: "" };
+  // Otherwise it opens body formatting (e.g. "REPLY:**bold** start") — keep it
+  return { body: `${postColon}${body}`.trim(), unclosed: "" };
+}
+
+function stripUnclosedHeaderTrailingWrapper(text, unclosed) {
+  let s = String(text || "").trim();
+  if (!s || !unclosed) return s;
+  // Match outer-first opener against trailing closer (e.g. opener `"*` expects `*` then `"` at end, so reverse order)
+  const expectedClosers = [...unclosed].reverse().map((ch) => HEADER_WRAPPER_CLOSE_MAP[ch] || "");
+  for (const closer of expectedClosers) {
+    if (closer && s.endsWith(closer)) {
+      // For `*`, avoid stripping half of a balanced trailing `**bold**`
+      if (closer === "*" && s.endsWith("**")) {
+        const boldCount = (s.match(/\*\*/g) || []).length;
+        if (boldCount % 2 === 0) break;
+      }
+      s = s.slice(0, -closer.length).trim();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function unwrapOuterMarkdownAndQuotes(rawStr) {
+  let s = String(rawStr || "").trim();
+  let prev = "";
+  let guard = 0;
+  while (s && s !== prev && guard < 6) {
+    prev = s;
+    // 1. Strip balanced outer quotes (including contractions like 'that's wild')
+    s = stripBalancedOuterQuotes(s);
+    // 2. Unwrap symmetric whole-line ***...***, **...**, or *...*
+    if (s.startsWith("***") && s.endsWith("***") && s.length > 6 && s.indexOf("***", 3) === s.length - 3) {
+      s = s.slice(3, -3).trim();
+    } else if (s.startsWith("**") && s.endsWith("**") && s.length > 4 && s.indexOf("**", 2) === s.length - 2) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith("*") && s.endsWith("*") && !s.startsWith("**") && !s.endsWith("**") && s.length > 2 && s.indexOf("*", 1) === s.length - 1) {
+      s = s.slice(1, -1).trim();
+    }
+    // 3. Clean ONLY unbalanced standalone leading/trailing ** or * left by wrapped headers (`**REPLY: text**`, `*REPLY: text*`, `**REPLY:\n**\ntext`)
+    const boldCount = (s.match(/\*\*/g) || []).length;
+    if (boldCount % 2 === 1) {
+      if (s.endsWith("**")) s = s.slice(0, -2).trim();
+      else if (s.startsWith("**")) s = s.slice(2).trim();
+    }
+    const singleStars = (s.replace(/\*\*/g, "").match(/\*/g) || []).length;
+    if (singleStars % 2 === 1) {
+      if (s.endsWith("*") && !s.endsWith("**")) s = s.slice(0, -1).trim();
+      else if (s.startsWith("*") && !s.startsWith("**")) s = s.slice(1).trim();
+    }
+    guard += 1;
+  }
+  return s.trim();
+}
+
+function finalizeParsedReply(rawReply) {
+  let s = String(rawReply || "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
+  if (!s) return "";
+  // Reject bare header lines that slipped through (e.g. empty "REPLY:" / "INTENT:")
+  if (STRUCTURED_ANY_HEADER_RE.test(s) && s.replace(STRUCTURED_ANY_HEADER_RE, "").trim() === "") {
+    return "";
+  }
+  s = unwrapOuterMarkdownAndQuotes(s);
+  return s.trim();
+}
+
+function extractStructuredReply(rawText) {
+  const s = stripThinkingBlocks(rawText).text;
   if (!s) return "";
 
   const lines = s
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+  if (lines.length === 0) return "";
 
-  // Look for explicit REPLY: line (supports markdown **REPLY:** / **REPLY**: and localized labels)
+  // 1. Find explicit REPLY: header (supports bullets, numbers, bold/italic/quoted/backtick/blockquote/heading labels,
+  //    localized labels, same-line `REPLY: text`, next-line `REPLY:\ntext`, and multi-line replies after `REPLY:`)
+  let replyHeaderIdx = -1;
+  let replyHeaderMatch = null;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const m = lines[i].match(
-      /^\*{0,2}(?:REPLY|BALASAN|返信|回复|回覆|답글)\*{0,2}\s*[:：]\s*\*{0,2}\s*(.+)$/i
-    );
-    if (m && m[1]) {
-      return m[1].trim();
+    const m = lines[i].match(STRUCTURED_REPLY_HEADER_RE);
+    if (m) {
+      replyHeaderIdx = i;
+      replyHeaderMatch = m;
+      break;
     }
   }
 
-  // If the model started writing INTENT:/HOOK:/POINT: but never reached REPLY: (truncated), NEVER leak headers into X
-  if (/^\*{0,2}(?:INTENT|HOOK|POINT|INTI|要点)\*{0,2}\s*[:：]/i.test(lines[0])) {
-    if (lines.length >= 2) {
-      const candidate = lines[lines.length - 1];
-      if (!/^\*{0,2}(?:INTENT|HOOK|POINT|INTI|要点)\*{0,2}\s*[:：]/i.test(candidate)) {
-        return candidate;
-      }
+  if (replyHeaderIdx >= 0 && replyHeaderMatch) {
+    const parts = [];
+    const { body: inlineBody, unclosed: unclosedOpener } = resolveReplyHeaderBody(replyHeaderMatch);
+    if (inlineBody) parts.push(inlineBody);
+    for (let j = replyHeaderIdx + 1; j < lines.length; j++) {
+      if (STRUCTURED_ANY_HEADER_RE.test(lines[j])) break;
+      // Skip standalone markdown delimiter lines like `**` left on a separate line after `**REPLY:`
+      if (/^[*_`]+$/.test(lines[j])) continue;
+      parts.push(lines[j]);
     }
+    const joined = stripUnclosedHeaderTrailingWrapper(parts.join(" "), unclosedOpener);
+    return finalizeParsedReply(joined);
+  }
+
+  // 2. If the model started writing INTENT:/HOOK:/POINT: headers but never emitted REPLY: (truncated), NEVER guess or leak headers!
+  if (lines.some((line) => STRUCTURED_ANY_HEADER_RE.test(line))) {
     return "";
   }
 
-  // Fallback for models that ignored the 2-line template and returned a direct reply
-  return s.replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
+  // 3. Fallback for models that ignored the 3-line template and returned a direct reply
+  return finalizeParsedReply(s);
 }
 
 function patchCompletionReply(res, cleanReply) {
@@ -1390,6 +1977,10 @@ function patchCompletionReply(res, cleanReply) {
   if (Array.isArray(clonedData.choices) && clonedData.choices.length > 0) {
     const first = { ...clonedData.choices[0] };
     first.message = { ...(first.message || {}), content: cleanReply };
+    // Keep legacy completions choices[0].text synchronized so content.js never falls back to stale unpatched text
+    if (Object.prototype.hasOwnProperty.call(first, "text")) {
+      first.text = cleanReply;
+    }
     clonedData.choices = [first, ...clonedData.choices.slice(1)];
   }
   return { ...res, data: clonedData };
@@ -1456,8 +2047,22 @@ function extractPostTopicKeywords(post) {
   const out = [];
   const seen = new Set();
 
-  // 1. Keep $tickers (both "$inj" and "inj") and numbers ("2", "524m", "1.5b")
-  const tickerMatches = raw.match(/\$[A-Za-z][A-Za-z0-9]{1,9}\b/g) || [];
+  // Strip full, www., IPv4:port/path, and general scheme-less URLs using RFC-safe ASCII URL chars (never consuming adjacent CJK, em-dash, or comma+$ticker)
+  const URL_ASCII_TAIL = "(?:(?![,;.]\\$[A-Za-z])[A-Za-z0-9\\-._~:/?#[\\]@!$&'()*+,;=%])+";
+  const rawNoUrls = raw
+    .replace(new RegExp(`https?:\\/\\/${URL_ASCII_TAIL}`, "gi"), " ")
+    .replace(new RegExp(`(?<![\\p{L}\\p{N}@_])www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?::\\d{2,5})?(?:\\/${URL_ASCII_TAIL})?`, "giu"), " ")
+    .replace(new RegExp(`(?<![\\p{L}\\p{N}@_.])(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{2,5}(?:\\/${URL_ASCII_TAIL})?|\\/${URL_ASCII_TAIL})`, "giu"), " ")
+    .replace(
+      new RegExp(
+        `(?<![\\p{L}\\p{N}@_])(?:[a-z0-9-]+\\.)+(?!(?:js|ts|jsx|tsx|css|html|json|md|py|rb|go|rs|cpp|hpp|java|php|png|jpg|jpeg|gif|svg|webp|mp4|pdf|zip)\\/)(?:[a-z]{2,12})(?::\\d{2,5})?\\/${URL_ASCII_TAIL}`,
+        "giu"
+      ),
+      " "
+    );
+
+  // 1. Keep $tickers (both "$inj" and "inj") and standalone numbers ("2", "524m", "1.5b", "$1,000,000", "100%")
+  const tickerMatches = rawNoUrls.match(/\$[A-Za-z][A-Za-z0-9]{1,9}\b/g) || [];
   for (const t of tickerMatches) {
     const clean = t.slice(1).toLowerCase();
     if (!seen.has(clean)) {
@@ -1466,28 +2071,32 @@ function extractPostTopicKeywords(post) {
     }
   }
 
-  const numMatches = raw.match(/\$?\d+(?:[.,]\d+)?(?:%|x|k|m|b|t|h|d)?\b/gi) || [];
+  // Require no preceding '.' so version numbers like "v5.4.2", "Web3.0", "iOS18.2" don't emit sliced fragments ("4.2", "0", "2")
+  const NUM_TOKEN_RE = /(?<![\p{L}\p{N}_.])\$?\d+(?:[.,]\d+)*(?:%|x|k|m|b|t|h|d)?(?![\p{L}\p{N}_])/giu;
+  const numMatches = rawNoUrls.match(NUM_TOKEN_RE) || [];
   for (const n of numMatches) {
     const clean = n.toLowerCase();
-    if (!seen.has(clean)) {
+    const bareClean = clean.startsWith("$") ? clean.slice(1) : clean;
+    if (!seen.has(clean) && !seen.has(bareClean)) {
       seen.add(clean);
+      seen.add(bareClean);
       out.push(n);
     }
   }
 
-  // 2. Meaningful topic words (including 3-char domain nouns like "dip", "rwa", "tvl", "ath", "etf", "fee", "gas")
+  // 2. Meaningful topic words (blank out matched numeric tokens first so "$1,000m" / "3.1415x" never split into "000m" / "1415x")
   const KEEP_SHORT = new Set(["dip", "rwa", "tvl", "ath", "etf", "fee", "apr", "apy", "dex", "cex", "nft", "bug", "gas", "bot", "api", "app", "gpu", "cpu", "llm"]);
-  const words = raw
-    .replace(/https?:\/\/\S+/gi, " ")
+  const words = rawNoUrls
+    .replace(NUM_TOKEN_RE, " ")
     .replace(/@[A-Za-z0-9_]+/g, " ")
-    .replace(/[^A-Za-z0-9\u00c0-\u024f\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .split(/\s+/)
     .map((w) => w.trim().toLowerCase())
-    .filter((w) => w && !TOPIC_STOPWORDS.has(w) && (w.length >= 4 || KEEP_SHORT.has(w)));
+    .filter((w) => w && !/^\d+$/.test(w) && !TOPIC_STOPWORDS.has(w) && (w.length >= 4 || KEEP_SHORT.has(w) || (VI_EXCLUSIVE_RE.test(w) && w.length >= 2)));
 
   for (const w of words) {
-    // Normalize elongated words like "sooooon" -> "soon"
-    const deElongated = w.replace(/(.)\1{2,}/g, "$1$1");
+    // Normalize elongated letters ONLY (never corrupt numeric strings like "100000" -> "100")
+    const deElongated = w.replace(/(\p{L})\1{2,}/gu, "$1$1");
     if (TOPIC_STOPWORDS.has(deElongated) || ABSTRACT_FILLER_WORDS.has(deElongated)) continue;
     if (!seen.has(deElongated)) {
       seen.add(deElongated);
@@ -1499,8 +2108,11 @@ function extractPostTopicKeywords(post) {
   return out;
 }
 
+const NON_LATIN_LETTER_G_RE = /(?!\p{Script=Latin})\p{L}/gu;
+const LATIN_LETTER_G_RE = /\p{Script=Latin}/gu;
+
 function isGenericOrDetachedReply(replyText, post, lang, options = {}) {
-  const clean = String(replyText || "").trim();
+  const clean = stripBalancedOuterQuotes(String(replyText || "").trim());
   if (!clean || options.mood === "greeting") return false;
 
   // 1. Direct match on known generic subtweets / filler ("where the good stuff starts", "love to see it", etc.)
@@ -1508,82 +2120,100 @@ function isGenericOrDetachedReply(replyText, post, lang, options = {}) {
     return true;
   }
 
-  // Only run Latin lexical/grammar checks on Latin-script languages
-  if (lang?.nonLatin || lang?.cjk || lang?.korean) {
+  // Only skip Latin lexical/grammar checks when target lang is non-Latin OR reply is genuinely non-Latin-majority
+  // (prevents a single CT symbol like α/Ξ/µ or modifier apostrophe ʼ from bypassing Quality Guard on English replies)
+  const cleanNoKaomoji = clean.replace(KAOMOJI_RE, "");
+  const nonLatinCount = countMatches(NON_LATIN_LETTER_G_RE, cleanNoKaomoji);
+  const latinCount = countMatches(LATIN_LETTER_G_RE, cleanNoKaomoji);
+  const isMajorityNonLatin = nonLatinCount >= 2 && nonLatinCount * 2 >= latinCount;
+  if (lang?.nonLatin || lang?.cjk || lang?.korean || isMajorityNonLatin) {
     return false;
   }
 
   const words = clean
     .toLowerCase()
-    .replace(/[^a-z0-9$\u00c0-\u024f'?\s,]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}$'?\s,]/gu, " ")
     .split(/\s+/)
     .filter(Boolean);
 
-  // 2. Dangling subordinate clause fragment (<8 words starting with where/when/because/while/until with no '?' and no comma)
-  if (
+  // Strip URLs before checking '?' so query params (?utm_source=x) never falsely mark declarative tweets as questions
+  const postPrimaryText = [post?.articleTitle, post?.tweetText, post?.selfThreadContinuation]
+    .filter(Boolean)
+    .join(" ")
+    .replace(/https?:\/\/\S+/gi, " ");
+  const postAsksWhy =
+    /[?？]/.test(postPrimaryText) || /\b(?:why|how\s+come|what\s+makes)\b/i.test(postPrimaryText);
+  const postAsksWhen = /\bwhen\b/i.test(postPrimaryText) && /[?？]/.test(postPrimaryText);
+  const postAsksWhere = /\bwhere\b/i.test(postPrimaryText) && /[?？]/.test(postPrimaryText);
+  const isDirectQuestionAnswer =
+    (postAsksWhy && /^because\b/i.test(clean)) ||
+    (postAsksWhen && /^when\b/i.test(clean)) ||
+    (postAsksWhere && /^where\b/i.test(clean));
+  const isDanglingSubordinate =
     words.length <= 7 &&
     !/[?,]/.test(clean) &&
-    /^(?:where|when|because|while|until|unless)\b/i.test(clean)
-  ) {
-    return true;
-  }
+    /^(?:where|when|because|while|until|unless)\b/i.test(clean) &&
+    !isDirectQuestionAnswer;
 
-  // 3. Zero-anchor check on substantive posts: if the post has concrete topic words ANDVision isn't the sole context,
-  // check whether the reply shares ANY stem/number/ticker/concept with the post OR uses concrete domain vocabulary
+  // 2. Zero-anchor check on substantive posts: if Vision isn't the sole context, check lexical/concept overlap FIRST
   const hasVisionOnly = Boolean(options.visionAttached) && cleanPrimaryLen(post) < 20;
   if (hasVisionOnly) return false;
 
   const topicKeywords = extractPostTopicKeywords(post);
-  if (topicKeywords.length < 3) return false;
-
-  const normTopicLower = topicKeywords.map((t) => t.replace(/^\$/, "").toLowerCase());
-  const topicStems = normTopicLower
-    .filter((t) => t.length >= 4)
-    .map((t) => t.slice(0, 4));
-
-  // Expand market concept groups present in the post
-  const activeConceptWords = new Set();
-  for (const group of MARKET_CONCEPT_GROUPS) {
-    if (normTopicLower.some((tk) => group.some((g) => tk.startsWith(g) || g.startsWith(tk)))) {
-      for (const g of group) activeConceptWords.add(g);
-    }
-  }
-
   const cleanReplyTokens = clean
     .toLowerCase()
-    .replace(/[^a-z0-9\u00c0-\u024f\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .split(/\s+/)
     .filter(Boolean);
 
   let hasPostAnchor = false;
-  for (const rw of cleanReplyTokens) {
-    if (normTopicLower.includes(rw)) {
-      hasPostAnchor = true;
-      break;
+  if (topicKeywords.length > 0) {
+    const normTopicLower = topicKeywords.map((t) => t.replace(/^\$/, "").toLowerCase());
+    const topicStems = normTopicLower
+      .filter((t) => t.length >= 4)
+      .map((t) => t.slice(0, 4));
+
+    // Expand market concept groups present in the post
+    const activeConceptWords = new Set();
+    for (const group of MARKET_CONCEPT_GROUPS) {
+      if (normTopicLower.some((tk) => group.some((g) => tk.startsWith(g) || g.startsWith(tk)))) {
+        for (const g of group) activeConceptWords.add(g);
+      }
     }
-    if (rw.length >= 4 && topicStems.some((st) => rw.startsWith(st))) {
-      hasPostAnchor = true;
-      break;
-    }
-    if (activeConceptWords.has(rw)) {
-      hasPostAnchor = true;
-      break;
-    }
-    if (/^\d/.test(rw) && normTopicLower.some((tk) => /^\d/.test(tk))) {
-      hasPostAnchor = true;
-      break;
+
+    for (const rw of cleanReplyTokens) {
+      if (normTopicLower.includes(rw)) {
+        hasPostAnchor = true;
+        break;
+      }
+      if (rw.length >= 4 && topicStems.some((st) => rw.startsWith(st))) {
+        hasPostAnchor = true;
+        break;
+      }
+      if (activeConceptWords.has(rw)) {
+        hasPostAnchor = true;
+        break;
+      }
+      if (/^\d/.test(rw) && normTopicLower.some((tk) => /^\d/.test(tk))) {
+        hasPostAnchor = true;
+        break;
+      }
     }
   }
 
   if (hasPostAnchor) return false;
+  if (isDanglingSubordinate) return true;
+  if (topicKeywords.length < 3) return false;
 
   // Reply has ZERO lexical/concept overlap with the post — flag as off_context if its content words are mostly generic filler!
   const isEnFuncWord = (word) => {
     EN_FUNC_STOP.lastIndex = 0;
     return EN_FUNC_STOP.test(word);
   };
+  const isVietnameseReply = lang?.code === "vi" || VI_EXCLUSIVE_RE.test(clean);
+  const minContentLen = isVietnameseReply ? 2 : 3;
   const contentWords = cleanReplyTokens.filter(
-    (w) => w.length >= 3 && !TOPIC_STOPWORDS.has(w) && !isEnFuncWord(w)
+    (w) => w.length >= minContentLen && !TOPIC_STOPWORDS.has(w) && !isEnFuncWord(w)
   );
 
   if (contentWords.length === 0) return true;
@@ -1594,19 +2224,61 @@ function isGenericOrDetachedReply(replyText, post, lang, options = {}) {
   return false;
 }
 
+const SPACE_FREE_SCRIPT_RE =
+  /[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f\u4e00-\u9fff\u3400-\u4dbf\u0e00-\u0e7f]/g;
+
 function computeWordOverlapRatio(a, b) {
-  const toWords = (s) =>
+  const cleanStr = (s) =>
     String(s || "")
+      .replace(KAOMOJI_RE, " ")
       .toLowerCase()
       .replace(/https?:\/\/\S+/gi, " ")
       .replace(/[$@#][a-z0-9_]+/gi, " ")
-      .replace(/[^a-z0-9\u00c0-\u024f\s]/gi, " ")
-      .split(/\s+/)
-      .filter((w) => w.length >= 4);
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
 
-  const wordsA = toWords(a);
-  const wordsB = new Set(toWords(b));
-  if (wordsA.length < 4 || wordsB.size < 4) return 0;
+  const ca = cleanStr(a);
+  const cb = cleanStr(b);
+  if (!ca || !cb) return 0;
+
+  // Character-bigram overlap ONLY when texts are genuinely space-free CJK/Thai (>=2 space-free chars & majority non-Latin)
+  const sfA = countMatches(SPACE_FREE_SCRIPT_RE, ca);
+  const sfB = countMatches(SPACE_FREE_SCRIPT_RE, cb);
+  const compactA = ca.replace(/\s+/g, "");
+  const compactB = cb.replace(/\s+/g, "");
+  const isSpaceFree =
+    (sfA >= 2 && sfA * 2 >= compactA.length) || (sfB >= 2 && sfB * 2 >= compactB.length);
+
+  if (isSpaceFree) {
+    if (compactA.length < 4 || compactB.length < 4) return 0;
+    const bigramsA = [];
+    for (let i = 0; i < compactA.length - 1; i++) {
+      bigramsA.push(compactA.slice(i, i + 2));
+    }
+    const bigramsB = new Set();
+    for (let i = 0; i < compactB.length - 1; i++) {
+      bigramsB.add(compactB.slice(i, i + 2));
+    }
+    if (bigramsA.length < 3 || bigramsB.size < 3) return 0;
+    let shared = 0;
+    for (const bg of bigramsA) {
+      if (bigramsB.has(bg)) shared += 1;
+    }
+    return shared / bigramsA.length;
+  }
+
+  // Unicode-aware word overlap (supports Vietnamese, Korean, Cyrillic, Arabic w/ harakat, Hindi w/ matras, Latin)
+  const useShorterMin =
+    VI_EXCLUSIVE_RE.test(ca) ||
+    VI_EXCLUSIVE_RE.test(cb) ||
+    /[\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]/.test(ca + cb);
+  const minWordLen = useShorterMin ? 2 : 4;
+  const minTokens = useShorterMin ? 3 : 4;
+
+  const wordsA = ca.split(/\s+/).filter((w) => w.length >= minWordLen);
+  const wordsB = new Set(cb.split(/\s+/).filter((w) => w.length >= minWordLen));
+  if (wordsA.length < minTokens || wordsB.size < minTokens) return 0;
   let shared = 0;
   for (const w of wordsA) {
     if (wordsB.has(w)) shared += 1;
@@ -1675,18 +2347,32 @@ function auditGeneratedReply(replyText, post, lang, options = {}) {
 }
 
 function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
-  const postSnippet = String(
-    post?.tweetText ||
-      post?.articleTitle ||
-      post?.selfThreadContinuation ||
-      post?.pollOptions ||
-      post?.quotedText ||
-      post?.cardSummary ||
-      post?.imageAlt ||
-      ""
-  ).slice(0, 320);
+  // Combine ALL available post context fields and place high-priority [Community Note] right after main post so it is never truncated away
+  const snippetParts = [];
+  if (post?.articleTitle) snippetParts.push(`[Article] ${String(post.articleTitle).slice(0, 140)}`);
+  if (post?.tweetText) snippetParts.push(String(post.tweetText).slice(0, 320));
+  if (post?.communityNote) {
+    snippetParts.push(`[Community Note] ${String(post.communityNote).slice(0, 220)}`);
+  }
+  if (post?.quotedText) snippetParts.push(`[Quoted] ${String(post.quotedText).slice(0, 220)}`);
+  if (post?.selfThreadContinuation) {
+    snippetParts.push(`[Thread] ${String(post.selfThreadContinuation).slice(0, 160)}`);
+  }
+  if (post?.pollOptions) snippetParts.push(`[Poll] ${String(post.pollOptions).slice(0, 120)}`);
+  if (post?.cardSummary) snippetParts.push(`[Card] ${String(post.cardSummary).slice(0, 140)}`);
+  if (post?.imageAlt) snippetParts.push(`[Image Alt] ${String(post.imageAlt).slice(0, 140)}`);
+  const postSnippet = snippetParts.join("\n").slice(0, 960);
+
+  const isQuoteMode = (options.composerMode || post?.composerMode) === "quote";
+  const isSensitive = options.mood === "sensitive" || options.register === "empathetic";
+  const isEmptyIssue = issues.includes("empty");
 
   const fixNotes = [];
+  if (isEmptyIssue) {
+    fixNotes.push(
+      "The previous output contained no usable reply line (only truncated headers or empty output). Write ONE fresh, complete, natural response from scratch with NO INTENT:/HOOK:/REPLY: labels."
+    );
+  }
   if (issues.includes("wrong_lang")) {
     fixNotes.push(`Must be 100% natural native ${lang.label} (${lang.nativeName || lang.label}) — ZERO English sentences if target is non-English.`);
   }
@@ -1711,10 +2397,20 @@ function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
   if (issues.includes("same_as_previous") && options.previousDraft) {
     fixNotes.push(`Completely abandon the angle/wording of "${options.previousDraft}" and react to a different aspect of the post.`);
   }
+  if (options.userSeed) {
+    fixNotes.push(`Honor the user's intended direction/seed naturally: "${options.userSeed}".`);
+  }
+  if (options.angle && options.angle !== "auto" && !(isSensitive && options.angle === "witty")) {
+    fixNotes.push(`Keep the requested reaction angle: ${options.angle}.`);
+  }
+  if (fixNotes.length === 0) {
+    fixNotes.push("Write ONE natural, concrete, grounded response directly reacting to the post.");
+  }
 
   const targetDesc = `${lang.label}${lang.nativeName ? ` (${lang.nativeName})` : ""}`;
-  const registerHint =
-    lang.code === "ja" && options.register !== "casual"
+  const registerHint = isSensitive
+    ? "1 brief, sincere, respectful line (no jokes, no casual slang, no emojis, no quotes)."
+    : lang.code === "ja" && options.register !== "casual"
       ? "Use soft natural Japanese (やわらかい口語〜軽い敬語), no '。', no emojis."
       : lang.code === "ko" && options.register !== "casual"
         ? "Use natural polite Korean (해요체), no ending period, no emojis."
@@ -1726,20 +2422,31 @@ function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
               ? "1 short natural line (4–12 words), no ending period, no emojis."
               : "1 short casual line (4–12 words), lowercase, no ending period, no emojis, no quotes.";
 
+  const modeVerb = isQuoteMode ? "X Quote Tweet commentary" : "X reply";
+  const userText = isEmptyIssue
+    ? `${postSnippet ? `Target post:\n${postSnippet}\n\n` : ""}` +
+      `The previous attempt produced no usable final line. Write a fresh ${modeVerb} strictly in ${targetDesc}:`
+    : `${postSnippet ? `Target post:\n${postSnippet}\n\n` : ""}` +
+      `Draft to fix: ${draftReply}\n\n` +
+      `Output ONLY the fixed ${targetDesc} ${modeVerb}:`;
+
+  const visionImgs = Array.isArray(options.visionImages) ? options.visionImages : [];
+  const userContent =
+    options.visionAttached && visionImgs.length > 0
+      ? buildUserContentWithVision(userText, visionImgs, true)
+      : userText;
+
   return [
     {
       role: "system",
       content:
-        `Rewrite the draft X reply strictly in natural native ${targetDesc}. ` +
+        `${isEmptyIssue ? "Write a fresh" : "Rewrite the draft"} ${modeVerb} strictly in natural native ${targetDesc}. ` +
         `Fix these exact issues:\n- ${fixNotes.join("\n- ")}\n` +
-        `Format: ${registerHint} Output ONLY the final reply line (no POINT/REPLY prefix).`,
+        `Format: ${registerHint} Output ONLY the final ${isQuoteMode ? "quote commentary" : "reply"} line (no INTENT/HOOK/POINT/REPLY prefix).`,
     },
     {
       role: "user",
-      content:
-        `Target post: ${postSnippet}\n` +
-        `Draft to fix: ${draftReply}\n\n` +
-        `Output ONLY the fixed ${targetDesc} reply:`,
+      content: userContent,
     },
   ];
 }
@@ -1841,19 +2548,23 @@ async function fetchImageAsDataUrl(url, maxAllowedBytes = MAX_INLINE_IMAGE_BYTES
 }
 
 async function prepareVisionImagePayloads(imageUrls) {
-  if (!Array.isArray(imageUrls) || imageUrls.length === 0) return [];
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
+    return { payloads: [], survivingUrls: [] };
+  }
   const validUrls = imageUrls
     .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u))
     .slice(0, MAX_VISION_IMAGES);
-  if (validUrls.length === 0) return [];
+  if (validUrls.length === 0) return { payloads: [], survivingUrls: [] };
 
   const fetched = await Promise.all(validUrls.map((url) => fetchImageAsDataUrl(url, MAX_INLINE_IMAGE_BYTES)));
   const payloads = [];
+  const survivingUrls = [];
   let totalBytes = 0;
 
   for (let i = 0; i < fetched.length; i++) {
     const item = fetched[i];
     if (!item || !item.payload) continue;
+    survivingUrls.push(validUrls[i]);
     if (item.bytes > 0) {
       if (totalBytes + item.bytes <= MAX_TOTAL_INLINE_BYTES) {
         totalBytes += item.bytes;
@@ -1866,7 +2577,7 @@ async function prepareVisionImagePayloads(imageUrls) {
       payloads.push(item.payload);
     }
   }
-  return payloads;
+  return { payloads, survivingUrls };
 }
 
 function buildUserContentWithVision(textPrompt, resolvedImages, visionEnabled) {
@@ -1896,6 +2607,10 @@ function extractMessageContentString(raw) {
       .map((part) => {
         if (typeof part === "string") return part;
         if (part && typeof part === "object") {
+          // Never extract explicit thinking/reasoning content blocks into the reply text
+          if (typeof part.type === "string" && /^(?:thinking|reasoning)/i.test(part.type)) {
+            return "";
+          }
           return typeof part.text === "string"
             ? part.text
             : typeof part.content === "string"
@@ -1905,35 +2620,93 @@ function extractMessageContentString(raw) {
         return "";
       })
       .filter(Boolean)
-      .join(" ");
+      .join("\n");
   }
   return "";
 }
 
-function extractReplyContentFromData(data) {
+function inspectReplyContentFromData(data) {
   const msg = data?.choices?.[0]?.message;
   let text = extractMessageContentString(msg?.content);
   if (!text && typeof data?.choices?.[0]?.text === "string") {
     text = data.choices[0].text;
   }
-  return String(text || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
-    .trim();
+  const hasThinkingArrayBlock = Boolean(
+    Array.isArray(msg?.content) &&
+      msg.content.some((p) => p && typeof p.type === "string" && /^(?:thinking|reasoning)/i.test(p.type))
+  );
+  const stripped = stripThinkingBlocks(text);
+  const reasoningTruncated = Boolean(
+    stripped.reasoningOnly ||
+      ((Boolean(msg?.reasoning_content) || Boolean(msg?.reasoning) || hasThinkingArrayBlock) &&
+        !stripped.text)
+  );
+  return {
+    text: stripped.text,
+    rawText: String(text || ""),
+    reasoningTruncated,
+  };
+}
+
+function extractReplyContentFromData(data) {
+  return inspectReplyContentFromData(data).text;
 }
 
 function isNonVisionConfigError(res) {
   if (!res || !res.data) return false;
-  const raw =
-    typeof res.data.error === "string"
-      ? res.data.error
-      : typeof res.data.error?.message === "string"
-        ? res.data.error.message
-        : typeof res.data.error?.code === "string"
-          ? res.data.error.code
-          : JSON.stringify(res.data.error || res.data._raw || "");
-  return /model[_ ]?not[_ ]?found|does not exist|unknown model|invalid[_ ]?api[_ ]?key|unauthorized|authentication|insufficient[_ ]?quota|billing|rate[_ ]?limit|context[_ ]?length/i.test(
-    String(raw)
+  const root = Array.isArray(res.data) ? res.data[0] : res.data;
+  if (!root || typeof root !== "object") {
+    return typeof res.data === "string"
+      ? /model[\s_-]?not[\s_-]?found|unknown[\s_-]?model|invalid[\s_-]?api[\s_-]?key|unauthorized|authentication|insufficient[\s_-]?(?:quota|balance|credits?|funds)|rate[\s_-]?limit/i.test(
+          res.data
+        )
+      : false;
+  }
+  const errObj = root.error;
+  const parts = [];
+  const collectErrObj = (obj) => {
+    if (!obj) return;
+    if (typeof obj === "string") {
+      parts.push(obj);
+      return;
+    }
+    if (typeof obj !== "object") return;
+    if (obj.code) parts.push(String(obj.code));
+    if (obj.type) parts.push(String(obj.type));
+    if (obj.message) parts.push(String(obj.message));
+    if (typeof obj.error === "string") parts.push(obj.error);
+    else if (obj.error && typeof obj.error === "object") {
+      if (obj.error.code) parts.push(String(obj.error.code));
+      if (obj.error.type) parts.push(String(obj.error.type));
+      if (obj.error.message) parts.push(String(obj.error.message));
+    }
+    if (obj.metadata && typeof obj.metadata === "object") {
+      if (typeof obj.metadata.raw === "string") parts.push(obj.metadata.raw);
+      if (typeof obj.metadata.message === "string") parts.push(obj.metadata.message);
+    }
+  };
+  collectErrObj(errObj);
+  if (root.code) parts.push(String(root.code));
+  if (Array.isArray(root.choices) && root.choices[0]?.error) {
+    collectErrObj(root.choices[0].error);
+  }
+  if (typeof root.message === "string") parts.push(root.message);
+  if (typeof root.detail === "string") {
+    parts.push(root.detail);
+  } else if (Array.isArray(root.detail)) {
+    for (const d of root.detail) {
+      if (typeof d === "string") parts.push(d);
+      else if (d && typeof d.msg === "string") parts.push(d.msg);
+      else if (d && typeof d.message === "string") parts.push(d.message);
+    }
+  } else if (root.detail && typeof root.detail === "object") {
+    collectErrObj(root.detail);
+  }
+  if (typeof root._raw === "string") parts.push(root._raw);
+  const combined = parts.join(" ");
+  // Exclude context_length so image-inflated context overflows still fall back to text-only, and scope "does not exist" to model errors
+  return /model[\s_-]?not[\s_-]?found|\bmodel\b[^.\n]{0,60}(?:not\s+found|does\s+not\s+exist)|unknown[\s_-]?model|invalid[\s_-]?model|invalid[\s_-]?api[\s_-]?key|api[\s_-]?key\s+(?:not\s+valid|invalid|expired)|incorrect\s+api\s+key|unauthorized|authentication|insufficient[\s_-]?(?:quota|balance|credits?|funds)|quota[\s_-]?exceeded|billing|rate[\s_-]?limit/i.test(
+    combined
   );
 }
 
@@ -1942,12 +2715,15 @@ function hasAnyTargetNonLatinScript(text, lang) {
   if (!s || !lang) return false;
   switch (lang.code) {
     case "ja":
-      return /[\u3040-\u30ff\uff66-\uff9f]/.test(s);
+      return countMatches(KANA_RE, s.replace(KAOMOJI_RE, "")) >= 1;
     case "ko":
       return /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(s);
     case "zh-CN":
     case "zh-TW":
-      return /[\u4e00-\u9fff\u3400-\u4dbf]/.test(s);
+      return (
+        /[\u4e00-\u9fff\u3400-\u4dbf]/.test(s) &&
+        countMatches(KANA_RE, s.replace(KAOMOJI_RE, "")) === 0
+      );
     case "ru":
     case "uk":
       return /[\u0400-\u04ff]/.test(s);
@@ -1994,9 +2770,9 @@ function hasHostPermission(originPattern) {
   });
 }
 
-async function probeOrigin(origin) {
+async function probeOrigin(origin, maxProbeMs = PROBE_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), Math.max(1500, Math.min(PROBE_TIMEOUT_MS, maxProbeMs)));
   try {
     const resp = await fetch(origin + "/", {
       method: "GET",
@@ -2004,6 +2780,9 @@ async function probeOrigin(origin) {
       cache: "no-store",
       redirect: "manual",
     });
+    if (resp.type === "opaqueredirect" || resp.status === 0) {
+      return { reachable: true, status: "3xx redirect" };
+    }
     return { reachable: true, status: resp.status };
   } catch (e) {
     return {
@@ -2015,7 +2794,16 @@ async function probeOrigin(origin) {
   }
 }
 
-async function runCompletion({ endpoint, parsedEndpoint, originPattern, apiKey, body, timeoutMs }) {
+async function runCompletion({
+  endpoint,
+  parsedEndpoint,
+  originPattern,
+  apiKey,
+  body,
+  timeoutMs,
+  deadlineMs = 0,
+  skipProbe = false,
+}) {
   const granted = await hasHostPermission(originPattern);
   if (!granted) {
     return {
@@ -2029,10 +2817,17 @@ async function runCompletion({ endpoint, parsedEndpoint, originPattern, apiKey, 
 
   const limit = normalizeTimeout(timeoutMs);
   const startedAt = Date.now();
+  const hardDeadline = deadlineMs > 0 ? Math.min(startedAt + limit, deadlineMs) : startedAt + limit;
 
   const attempt = async () => {
+    const remainingMs = hardDeadline - Date.now();
+    if (remainingMs <= 300) {
+      const abortErr = new Error("Request deadline exceeded");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), limit);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
       const resp = await fetch(endpoint, {
         method: "POST",
@@ -2053,11 +2848,84 @@ async function runCompletion({ endpoint, parsedEndpoint, originPattern, apiKey, 
       } catch (e) {
         data = { _raw: rawBody.slice(0, 500) };
       }
+      const latencyMs = Date.now() - startedAt;
+
+      // Reject HTTP 200 HTML/non-JSON pages, empty-choices error envelopes (OpenRouter/LiteLLM/One-API), or choice-level errors
+      if (resp.ok) {
+        if (!data || typeof data !== "object" || Object.prototype.hasOwnProperty.call(data, "_raw")) {
+          const snippet = String(data?._raw || "")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 140);
+          return {
+            ok: false,
+            status: resp.status,
+            code: "invalid_response",
+            error: `HTTP ${resp.status} — Endpoint returned non-JSON response (check your Base URL)${snippet ? `: ${snippet}` : "."}`,
+            data,
+            latencyMs,
+          };
+        }
+        const hasErrorPayload = (e) => {
+          if (typeof e === "string") return e.trim().length > 0;
+          if (typeof e === "number") return Number.isFinite(e) && e !== 0;
+          if (typeof e === "boolean") return e === true;
+          if (Array.isArray(e)) return e.some(hasErrorPayload);
+          if (e && typeof e === "object") return Object.values(e).some(hasErrorPayload);
+          return false;
+        };
+        const root = Array.isArray(data)
+          ? data.length > 0 && data[0] && typeof data[0] === "object"
+            ? data[0]
+            : null
+          : data;
+        const hasChoices =
+          Boolean(root) &&
+          Array.isArray(root.choices) &&
+          root.choices.length > 0 &&
+          Boolean(root.choices[0] && typeof root.choices[0] === "object");
+        if (root && hasErrorPayload(root.error) && (!hasChoices || !extractReplyContentFromData(root))) {
+          return {
+            ok: false,
+            status: resp.status,
+            code: "upstream_error",
+            data,
+            latencyMs,
+          };
+        }
+        if (hasChoices && hasErrorPayload(root.choices[0]?.error) && !extractReplyContentFromData(root)) {
+          return {
+            ok: false,
+            status: resp.status,
+            code: "upstream_error",
+            data: { ...root, error: root.choices[0].error },
+            latencyMs,
+          };
+        }
+        if (!hasChoices) {
+          return {
+            ok: false,
+            status: resp.status,
+            code: "invalid_response",
+            error: `HTTP ${resp.status} — Response is missing OpenAI-compatible "choices" entries (check your Base URL / provider).`,
+            data,
+            latencyMs,
+          };
+        }
+        return {
+          ok: true,
+          status: resp.status,
+          data: root,
+          latencyMs,
+        };
+      }
+
       return {
         ok: resp.ok,
         status: resp.status,
         data,
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
       };
     } finally {
       clearTimeout(timer);
@@ -2071,6 +2939,7 @@ async function runCompletion({ endpoint, parsedEndpoint, originPattern, apiKey, 
     } catch (err) {
       lastErr = err;
       if (!err || err.name !== "TypeError" || i === 1) break;
+      if (hardDeadline - Date.now() <= RETRY_DELAY_MS + 1000) break;
       await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
     }
   }
@@ -2079,9 +2948,20 @@ async function runCompletion({ endpoint, parsedEndpoint, originPattern, apiKey, 
   const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
 
   if (err.name === "AbortError") {
-    const probe = await probeOrigin(parsedEndpoint.origin);
+    const canProbe =
+      !skipProbe && (deadlineMs <= 0 || deadlineMs - Date.now() > 3500);
+    if (!canProbe) {
+      return {
+        ok: false,
+        code: "timeout",
+        error: `Timed out after ${elapsedSec}s waiting for ${parsedEndpoint.host}. Try increasing "Request Timeout" in Settings.`,
+      };
+    }
+    const probeBudget = deadlineMs > 0 ? Math.min(PROBE_TIMEOUT_MS, deadlineMs - Date.now() - 1000) : PROBE_TIMEOUT_MS;
+    const probe = await probeOrigin(parsedEndpoint.origin, probeBudget);
+    const statusDesc = typeof probe.status === "number" ? `HTTP ${probe.status}` : String(probe.status || "reachable");
     const verdict = probe.reachable
-      ? `Server at ${parsedEndpoint.origin} is reachable (HTTP ${probe.status}), but ` +
+      ? `Server at ${parsedEndpoint.origin} is reachable (${statusDesc}), but ` +
         `/chat/completions did not finish within ${elapsedSec}s. ` +
         `Try increasing "Request Timeout" in Settings for slower reasoning models.`
       : `Host ${parsedEndpoint.host} did not respond over HTTP (${probe.reason}). ` +
@@ -2194,6 +3074,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       originPattern,
       apiKey: cleanKey,
       timeoutMs: Math.min(normalizeTimeout(timeoutMs), 25000),
+      skipProbe: true,
       body: {
         model: model,
         messages: [
@@ -2207,16 +3088,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             content: `Source language (${sourceLang || "non-English"}): ${String(replyText || "").slice(0, 280)}\nEnglish meaning:`,
           },
         ],
-        max_tokens: 256,
+        max_tokens: 512,
         temperature: 0.2,
         stream: false,
       },
     })
       .then((res) => {
         const translated = res?.ok ? extractReplyContentFromData(res.data) : "";
+        const cleanTranslation = stripBalancedOuterQuotes(translated).trim();
         sendResponse({
-          ok: Boolean(translated),
-          translation: translated.replace(/^["'“”‘’]+|["'“”‘’]+$/g, "").trim(),
+          ok: Boolean(cleanTranslation),
+          translation: cleanTranslation,
         });
       })
       .catch((err) =>
@@ -2227,9 +3109,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   (async () => {
     const baseTimeoutMs = normalizeTimeout(timeoutMs);
-    const overallDeadline = Date.now() + Math.min(baseTimeoutMs * 2 + 15000, 320000);
-    const remainingBudget = (minFloor = 8000) =>
-      Math.min(baseTimeoutMs, Math.max(minFloor, overallDeadline - Date.now()));
+    // Keep end-to-end budget strictly <= 270s (safely below Chrome MV3 300s hard Service Worker limit)
+    const overallDeadline = Date.now() + Math.min(baseTimeoutMs * 2 + 15000, 270000);
+    const remainingBudget = () => Math.min(baseTimeoutMs, Math.max(0, overallDeadline - Date.now()));
 
     const entityScanText = [
       post?.articleTitle,
@@ -2263,10 +3145,30 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u))
             .slice(0, MAX_VISION_IMAGES)
         : [];
-    const preparedVisionImages =
-      rawVisionUrls.length > 0 ? await prepareVisionImagePayloads(rawVisionUrls) : [];
+    const preparedVision =
+      rawVisionUrls.length > 0
+        ? await prepareVisionImagePayloads(rawVisionUrls)
+        : { payloads: [], survivingUrls: [] };
+    const preparedVisionImages = preparedVision.payloads;
+    const survivingVisionUrls = preparedVision.survivingUrls;
     const willAttachVision = preparedVisionImages.length > 0;
     const sentInlineDataUri = preparedVisionImages.some((u) => /^data:image\//i.test(u));
+
+    // Pre-flight guard: never invoke LLM with empty context if there is neither readable text nor a loaded image
+    if (!hasReadableTextContext(post) && !willAttachVision) {
+      const postHadImages = Array.isArray(post?.imageUrls) && post.imageUrls.length > 0;
+      const errMsg = !visionEnabled && postHadImages
+        ? "This post only has an image — enable Vision mode so AI can read it before replying."
+        : rawVisionUrls.length === 0
+          ? "No readable post text or valid image was found on this post."
+          : "Could not load the attached image(s) and this post has no readable text. Please retry or check if the image is still available.";
+      return {
+        ok: false,
+        code: "vision_required",
+        error: errMsg,
+        detectedLang: lang.code,
+      };
+    }
 
     const { systemLock, userReminder, hasMetrics } = contextLock(
       lang,
@@ -2301,13 +3203,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     );
     const usedVisionPayload = Array.isArray(multimodalContent);
     let finalVisionAttached = usedVisionPayload;
+    let activeVisionImages = preparedVisionImages;
 
     let firstRes = await runCompletion({
       endpoint,
       parsedEndpoint,
       originPattern,
       apiKey: cleanKey,
-      timeoutMs: baseTimeoutMs,
+      timeoutMs: Math.max(MIN_TIMEOUT_MS, remainingBudget()),
+      deadlineMs: overallDeadline,
       body: {
         model: model,
         messages: [
@@ -2320,19 +3224,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       },
     });
 
-    // If base64 payload triggered HTTP 413 Payload Too Large, retry Vision using lightweight remote URLs first
+    // If base64 payload triggered HTTP 413 Payload Too Large, retry Vision using ONLY surviving remote URLs (never dropped 404/SVG URLs)
+    const retry413Budget = remainingBudget();
     if (
       usedVisionPayload &&
       sentInlineDataUri &&
       firstRes &&
       !firstRes.ok &&
       firstRes.status === 413 &&
-      rawVisionUrls.length > 0 &&
-      overallDeadline - Date.now() > 6000
+      survivingVisionUrls.length > 0 &&
+      retry413Budget >= MIN_TIMEOUT_MS
     ) {
+      activeVisionImages = survivingVisionUrls;
       const remoteUrlContent = buildUserContentWithVision(
-        formatPostBlock(post, rawVisionUrls.length) + "\n\n" + userReminder,
-        rawVisionUrls,
+        formatPostBlock(post, survivingVisionUrls.length) + "\n\n" + userReminder,
+        survivingVisionUrls,
         visionEnabled
       );
       firstRes = await runCompletion({
@@ -2340,7 +3246,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         parsedEndpoint,
         originPattern,
         apiKey: cleanKey,
-        timeoutMs: remainingBudget(),
+        timeoutMs: retry413Budget,
+        deadlineMs: overallDeadline,
         body: {
           model: model,
           messages: [
@@ -2354,16 +3261,39 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       });
     }
 
-    // Automatic plain-text fallback if the configured model/gateway rejected Vision inputs (HTTP 400 / 413 / 415 / 422)
+    // Automatic plain-text fallback if the configured model/gateway rejected Vision inputs (HTTP 400 / 413 / 415 / 422
+    // OR HTTP 200 OpenRouter/proxy upstream_error envelopes carrying an inner 400/413/415/422 or unspecified error code)
     // Skip fallback when the upstream error is clearly a model/auth/quota misconfiguration
+    const innerErrRoot = Array.isArray(firstRes?.data) ? firstRes.data[0] : firstRes?.data;
+    const rawInnerCode =
+      innerErrRoot?.error?.code ?? innerErrRoot?.choices?.[0]?.error?.code ?? innerErrRoot?.code;
+    const parsedInnerCode =
+      rawInnerCode !== undefined && rawInnerCode !== null && String(rawInnerCode).trim() !== ""
+        ? Number(rawInnerCode)
+        : 0;
+    const isVisionRejectInnerCode =
+      parsedInnerCode === 0 ||
+      parsedInnerCode === 400 ||
+      parsedInnerCode === 413 ||
+      parsedInnerCode === 415 ||
+      parsedInnerCode === 422 ||
+      (Number.isNaN(parsedInnerCode) &&
+        /invalid[\s_-]?request|bad[\s_-]?request|unsupported[\s_-]?(?:media|image|vision|content|type)|payload[\s_-]?too[\s_-]?large|unprocessable|vision/i.test(
+          String(rawInnerCode)
+        ));
+    const isVisionRejectStatus = Boolean(
+      firstRes &&
+        (firstRes.status === 400 ||
+          firstRes.status === 413 ||
+          firstRes.status === 415 ||
+          firstRes.status === 422 ||
+          (firstRes.code === "upstream_error" && isVisionRejectInnerCode))
+    );
     if (
       usedVisionPayload &&
       firstRes &&
       !firstRes.ok &&
-      (firstRes.status === 400 ||
-        firstRes.status === 413 ||
-        firstRes.status === 415 ||
-        firstRes.status === 422) &&
+      isVisionRejectStatus &&
       !isNonVisionConfigError(firstRes)
     ) {
       // Never hallucinate a reply for an image-only post if the model rejected Vision and there is no text context
@@ -2377,7 +3307,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         };
       }
 
-      if (overallDeadline - Date.now() > 6000) {
+      const fallbackBudget = remainingBudget();
+      if (fallbackBudget >= MIN_TIMEOUT_MS) {
         finalVisionAttached = false;
         // Rebuild system prompt with visionAttached=false so the model never hallucinates unseen images
         const textOnlyLock = contextLock(
@@ -2401,7 +3332,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           parsedEndpoint,
           originPattern,
           apiKey: cleanKey,
-          timeoutMs: remainingBudget(),
+          timeoutMs: fallbackBudget,
+          deadlineMs: overallDeadline,
           body: {
             model: model,
             messages: [
@@ -2420,16 +3352,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return { ...firstRes, detectedLang: lang.code };
     }
 
-    const rawFirstContent = extractReplyContentFromData(firstRes.data);
+    const firstInfo = inspectReplyContentFromData(firstRes.data);
+    const rawFirstContent = firstInfo.text;
     const firstCandidate = extractStructuredReply(rawFirstContent);
     const cleanFirstRes = patchCompletionReply(firstRes, firstCandidate);
 
-    // Unified Post-Generation Quality Guard (language, AI slop, parroting, unseen media hallucination, length, regenerate duplicate, or truncated POINT-only output)
+    // If a reasoning model ran out of tokens inside <think>/reasoning_content, surface reasoningTruncated cleanly without Quality-Fix or polluting recentReplies
+    if (!firstCandidate && firstInfo.reasoningTruncated) {
+      return {
+        ...cleanFirstRes,
+        detectedLang: lang.code,
+        detectedLangLabel: lang.label,
+        reasoningTruncated: true,
+      };
+    }
+
+    // Unified Post-Generation Quality Guard (language, AI slop, parroting, unseen media hallucination, length, regenerate duplicate, or truncated header-only output)
     const auditOpts = {
       visionAttached: finalVisionAttached,
+      visionImages: finalVisionAttached ? activeVisionImages : [],
       mood,
       register,
+      composerMode: post?.composerMode || "reply",
       previousDraft: cleanPrevDraft,
+      userSeed: cleanUserSeed,
+      angle,
     };
     const issues = firstCandidate
       ? auditGeneratedReply(firstCandidate, post, lang, auditOpts)
@@ -2437,17 +3384,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         ? ["empty"]
         : [];
 
-    if (issues.length > 0 && (firstCandidate || rawFirstContent) && overallDeadline - Date.now() > 6000) {
+    let rewriteReasoningTruncated = false;
+    const rewriteBudget = remainingBudget();
+    if (issues.length > 0 && (firstCandidate || rawFirstContent) && rewriteBudget >= MIN_TIMEOUT_MS) {
       const rewriteRes = await runCompletion({
         endpoint,
         parsedEndpoint,
         originPattern,
         apiKey: cleanKey,
-        timeoutMs: remainingBudget(6000),
+        timeoutMs: rewriteBudget,
+        deadlineMs: overallDeadline,
+        skipProbe: true,
         body: {
           model: model,
           messages: buildQualityFixMessages(
-            firstCandidate || rawFirstContent,
+            firstCandidate,
             issues,
             lang,
             post,
@@ -2459,16 +3410,47 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         },
       });
 
-      const rawRewritten = rewriteRes?.ok ? extractReplyContentFromData(rewriteRes.data) : "";
-      const rewrittenText = extractStructuredReply(rawRewritten);
+      const rewriteInfo = rewriteRes?.ok
+        ? inspectReplyContentFromData(rewriteRes.data)
+        : { text: "", reasoningTruncated: false };
+      rewriteReasoningTruncated = Boolean(rewriteInfo.reasoningTruncated);
+      const rewrittenText = extractStructuredReply(rewriteInfo.text);
       if (rewrittenText) {
         const rewriteIssues = auditGeneratedReply(rewrittenText, post, lang, auditOpts);
         const recoveredEmpty = !firstCandidate && !rewriteIssues.includes("wrong_lang");
+        const isAcceptableNonLatinFallback = (txt, langObj) => {
+          if (!hasAnyTargetNonLatinScript(txt, langObj)) return false;
+          const cleaned = stripNoiseForLang(txt);
+          const low = cleaned.toLowerCase().replace(/\u0307/g, "");
+          const enFuncCount = countMatches(EN_FUNC_STOP, low);
+          if (enFuncCount >= 2) return false;
+          const latinW = countMatches(/\b[a-z]{3,}\b/g, low);
+          const targetRe =
+            langObj.code === "ja"
+              ? KANA_RE
+              : langObj.code === "ko"
+                ? /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/g
+                : langObj.code === "zh-CN" || langObj.code === "zh-TW"
+                  ? /[\u4e00-\u9fff\u3400-\u4dbf]/g
+                  : langObj.code === "ru" || langObj.code === "uk"
+                    ? /[\u0400-\u04ff]/g
+                    : langObj.code === "ar"
+                      ? /[\u0600-\u06ff\u0750-\u077f]/g
+                      : langObj.code === "th"
+                        ? /[\u0e00-\u0e7f]/g
+                        : /[\u0900-\u097f]/g;
+          const targetChars = countMatches(targetRe, String(txt || "").replace(KAOMOJI_RE, ""));
+          if (enFuncCount >= 1 && (targetChars < 3 || targetChars < countMatches(/[a-z]/g, low))) {
+            return false;
+          }
+          return targetChars >= (latinW > 0 ? Math.max(2, latinW) : 1);
+        };
         const langFixed =
           issues.includes("wrong_lang") &&
           (!rewriteIssues.includes("wrong_lang") ||
-            (!hasAnyTargetNonLatinScript(firstCandidate, lang) &&
-              hasAnyTargetNonLatinScript(rewrittenText, lang)));
+            (!rewriteIssues.includes("ai_slop") &&
+              !hasAnyTargetNonLatinScript(firstCandidate, lang) &&
+              isAcceptableNonLatinFallback(rewrittenText, lang)));
         const qualityImproved =
           !rewriteIssues.includes("wrong_lang") && rewriteIssues.length < issues.length;
 
@@ -2493,6 +3475,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       ...cleanFirstRes,
       detectedLang: lang.code,
       detectedLangLabel: lang.label,
+      reasoningTruncated: Boolean(!firstCandidate && (firstInfo.reasoningTruncated || rewriteReasoningTruncated)),
     };
   })()
     .then(sendResponse)

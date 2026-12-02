@@ -1,7 +1,7 @@
-// X AI Reply — Content Script (v5.4.1 Global Edition)
+// X AI Reply — Content Script (v5.4.2 Global Edition)
 // GPU-composited "AI Reply" + Quick Angle Mini-Menu, Alt+R Shortcut,
-// Vision Image Extractor (including Modal Underlying-Tweet Media Recovery),
-// Multi-Layer Context Engine, English Translation Preview, & Draft.js / Lexical Replace Handler.
+// Instant Reply Popup Source-Capture + Underlying-Tweet Context & Language Recovery,
+// Vision Image Extractor, English Translation Preview, & Draft.js / Lexical Replace Handler.
 
 const DEFAULT_BASE_URL = "https://api.x.ai/v1";
 const DEFAULT_MODEL = "grok-4.6-high";
@@ -35,7 +35,12 @@ let reconnectObserverTimer = null;
 
 const boxButtonMap = new WeakMap();
 const lastGeneratedByBox = new WeakMap();
+const modalBoundSnapshotMap = new WeakMap();
+const modalBoundMetaMap = new WeakMap();
+const placeholderComposerBoxes = new WeakSet();
 const mountedGroups = new Set();
+let lastClickedReplySnapshot = null;
+let hadOpenDialogLastCheck = false;
 
 // X has shipped multiple composer implementations (Draft.js + newer editors).
 // Match any of them instead of a single testid prefix.
@@ -63,9 +68,19 @@ function isDmOrNonReplySurface(el) {
 
 function isComposerBox(el) {
   if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+  if (el.disabled || el.readOnly) return false;
   if (isDmOrNonReplySurface(el) || isGrokSurface(el)) return false;
+  if (
+    el.closest?.(
+      '[data-testid^="birdwatch"], [data-testid*="altText" i], [data-testid*="report" i]'
+    )
+  ) {
+    return false;
+  }
 
+  const isTextarea = el.tagName === "TEXTAREA";
   const editable =
+    isTextarea ||
     el.matches?.(COMPOSER_SELECTOR) ||
     (el.getAttribute("contenteditable") === "true" &&
       Boolean(el.closest('[data-testid^="tweetTextarea"], [data-testid*="tweetTextarea"]')));
@@ -77,17 +92,41 @@ function isComposerBox(el) {
   if (el.getAttribute("contenteditable") === "plaintext-only" && el.getAttribute("role") === "textbox") {
     return true;
   }
-  const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("aria-placeholder") || ""}`;
+  const label = cleanText(
+    `${el.getAttribute("aria-label") || ""} ${el.getAttribute("placeholder") || ""} ${el.getAttribute("aria-placeholder") || ""}`
+  );
+  if (isTextarea) {
+    // Tighten <textarea> matching so Report Post ("Tell us more about this post"), Community Notes, and Postal code never match.
+    // Test each attribute separately (so "^" anchors work) and keep CJK/KO phrases OUT of the ASCII-only "\b" group
+    const textareaLabels = [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("aria-placeholder")]
+      .map((v) => cleanText(v || ""))
+      .filter(Boolean);
+    return textareaLabels.some((l) =>
+      /\b(?:post text|post your reply|compose post|new post|add another post|add a comment|tweet text|tweet your reply|what.?s happening|postea tu respuesta)\b|^(?:reply|quote|balas|posting balasan|responder|répondre|antworten)\b|^(?:返信をポスト|ポストテキスト|发布你的回复|發布你的回覆|發佈你的回覆|답글 게시하기)/i.test(
+        l
+      )
+    );
+  }
   return /post|reply|quote|what.?s happening|tweet|balas|kutip|返信|ポスト|回复|回覆|发帖|답글|게시|responder|répondre|antworten/i.test(label);
 }
 
 function hasAnyComposerHintInDom(scope) {
-  if (!scope || typeof scope.querySelector !== "function") return false;
-  return Boolean(
-    scope.querySelector(
-      '[contenteditable="true"], [contenteditable="plaintext-only"], textarea, [role="dialog"], dialog[open], [data-testid^="tweetButton"]'
-    )
+  if (!scope || typeof scope.querySelectorAll !== "function") return false;
+  const candidates = scope.querySelectorAll(
+    '[data-testid^="tweetButton"], [data-testid^="tweetTextarea"], [contenteditable="true"], [contenteditable="plaintext-only"], textarea, [role="dialog"], dialog[open]'
   );
+  for (const el of candidates) {
+    if (!el) continue;
+    if (
+      el.closest?.(
+        '[data-testid="DMDrawer"], [data-testid="HoverCard"], [data-testid="Dropdown"], [role="search"], [data-testid^="grok" i], [data-testid*="GrokDrawer" i]'
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function queryDeep(root, selector) {
@@ -102,12 +141,34 @@ function queryDeep(root, selector) {
         found.push(...node.querySelectorAll(selector));
       } catch (e) {}
     }
-    // Only check direct shadow hosts instead of querying all children
-    if (node.querySelectorAll) {
+    // Traverse shadow roots strictly within bounded scoped containers (NEVER allocate document.querySelectorAll("*"))
+    if (typeof node.querySelectorAll === "function") {
       try {
-        const shadowHosts = node.querySelectorAll("[data-testid], [role], [contenteditable]");
-        for (const child of shadowHosts) {
+        const containerHosts = node.querySelectorAll(
+          '[role="dialog"], dialog[open], [data-testid*="tweetTextarea"], #layers > div'
+        );
+        for (const child of containerHosts) {
           if (child.shadowRoot) visit(child.shadowRoot);
+        }
+        if (found.length === 0 && typeof document.createTreeWalker === "function") {
+          const walkRoots =
+            node === document
+              ? [
+                  document.getElementById("layers"),
+                  document.querySelector('[data-testid="primaryColumn"], main'),
+                ].filter(Boolean)
+              : [node];
+          let visitedCount = 0;
+          for (const wRoot of walkRoots) {
+            if (visitedCount >= 400) break;
+            const walker = document.createTreeWalker(wRoot, NodeFilter.SHOW_ELEMENT);
+            let cur = walker.nextNode();
+            while (cur && visitedCount < 400) {
+              visitedCount += 1;
+              if (cur.shadowRoot) visit(cur.shadowRoot);
+              cur = walker.nextNode();
+            }
+          }
         }
       } catch (e) {}
     }
@@ -116,36 +177,156 @@ function queryDeep(root, selector) {
   return found;
 }
 
+function isGrokChatRoute(pathname = location.pathname) {
+  return /^\/i\/grok(\/|$)/i.test(String(pathname || ""));
+}
+
 function isGrokSurface(el) {
   if (!el) return false;
-  if (/\/i\/grok|\/grok/i.test(location.pathname)) return true;
-  const text = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("placeholder") || ""} ${el.textContent || ""}`.slice(0, 240);
-  return /ask anything|what should we explore|meet grok/i.test(text);
+  if (isGrokChatRoute()) return true;
+  if (el.closest?.('[data-testid^="grok" i], [data-testid*="GrokDrawer" i]')) return true;
+  // Never inspect user-typed el.textContent (typing "ask anything" in a normal draft must not break composer detection)
+  const meta = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("placeholder") || ""} ${el.getAttribute?.("aria-placeholder") || ""} ${el.getAttribute?.("data-placeholder") || ""}`.slice(0, 240);
+  return /ask anything|what should we explore|meet grok/i.test(meta);
+}
+
+const COMPOSER_PLACEHOLDER_LABEL_RE =
+  /^(?:post your reply|what.?s happening\??|tweet your reply|posting balasan|返信をポスト|发布你的回复|發布你的回覆|發佈你的回覆|답글 게시하기|postea tu respuesta)[.!?…]{0,3}$/i;
+
+const PLACEHOLDER_WALK_SKIP_SEL = [
+  "article",
+  "aside",
+  "nav",
+  "header",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "svg",
+  "script",
+  "style",
+  "textarea",
+  "input",
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="heading"]',
+  '[role="search"]',
+  '[role="navigation"]',
+  '[role="banner"]',
+  '[role="complementary"]',
+  '[data-testid="sidebarColumn"]',
+  '[data-testid="tweet"]',
+  '[data-testid="tweetText"]',
+  '[data-testid="quoteTweet"]',
+  '[data-testid="DMDrawer"]',
+  '[data-testid="HoverCard"]',
+  '[data-testid="Dropdown"]',
+  '[data-testid^="grok" i]',
+  '[data-testid*="GrokDrawer" i]',
+  '[data-testid^="birdwatch"]',
+  '[data-testid*="altText" i]',
+  '[data-testid*="report" i]',
+  ".x-ai-reply-group",
+  ".x-ai-toast-host",
+].join(", ");
+
+function isEligiblePlaceholderEditable(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE || el.disabled || el.readOnly) return false;
+  const ce = el.getAttribute?.("contenteditable");
+  const isRealEditable = el.tagName === "TEXTAREA" || ce === "true" || ce === "plaintext-only";
+  if (!isRealEditable) return false;
+  if (isDmOrNonReplySurface(el) || isGrokSurface(el)) return false;
+  if (
+    el.closest?.(
+      '[data-testid^="birdwatch"], [data-testid*="altText" i], [data-testid*="report" i], [data-testid="sidebarColumn"], aside, nav, [role="search"], [role="complementary"]'
+    )
+  ) {
+    return false;
+  }
+  // If the editable carries its own explicit label/placeholder attributes, it must pass isComposerBox()
+  // rather than bypassing it (prevents Report/Note <textarea> or Article body editors from false-mounting)
+  const ownMeta = cleanText(
+    `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("placeholder") || ""} ${el.getAttribute?.("aria-placeholder") || ""}`
+  );
+  if (ownMeta && !isComposerBox(el)) return false;
+  return true;
 }
 
 function findComposerFromPlaceholder(root) {
-  if (/^\/messages(\/|$)|\/i\/grok|\/grok/i.test(location.pathname)) return [];
+  if (/^\/messages(\/|$)/i.test(location.pathname) || isGrokChatRoute()) return [];
   const scope = root && (root.querySelectorAll || root instanceof ShadowRoot) ? root : document;
   if (!hasAnyComposerHintInDom(scope)) return [];
-  const hints = [];
-  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const value = node.nodeValue || "";
-      return /post your reply|what.?s happening|tweet your reply|posting balasan|返信をポスト|发布你的回复|답글 게시하기|postea tu respuesta/i.test(value)
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_REJECT;
-    },
-  });
-  let textNode = walker.nextNode();
-  let guard = 0;
-  while (textNode && guard < 12) {
-    const el = textNode.parentElement;
-    if (el) hints.push(el);
-    textNode = walker.nextNode();
-    guard += 1;
+
+  // Prioritize modal roots (non-empty #layers, open dialogs) before primaryColumn/main so timeline content never starves modals
+  let walkRoots;
+  let hasMainRoot = false;
+  if (scope === document) {
+    const layersEl = document.getElementById("layers");
+    const mainEl = document.querySelector('[data-testid="primaryColumn"], main');
+    hasMainRoot = Boolean(mainEl);
+    const rawRoots = [
+      layersEl && layersEl.childElementCount > 0 ? layersEl : null,
+      ...document.querySelectorAll('[role="dialog"], dialog[open]'),
+      mainEl,
+    ].filter(Boolean);
+    walkRoots = rawRoots.filter(
+      (r, idx) => !rawRoots.some((other, oIdx) => oIdx !== idx && other.contains(r))
+    );
+    if (walkRoots.length === 0) {
+      walkRoots = [document.body || document];
+    }
+  } else {
+    walkRoots = [scope];
   }
 
-  const buttons = queryDeep(scope, '[data-testid="tweetButtonInline"], [data-testid="tweetButton"]');
+  const hints = [];
+  const collectHintsFrom = (wRoot) => {
+    const walker = document.createTreeWalker(
+      wRoot,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            if (node !== wRoot && node.matches?.(PLACEHOLDER_WALK_SKIP_SEL)) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_SKIP;
+          }
+          const trimmed = (node.nodeValue || "").trim();
+          return trimmed.length > 0 && trimmed.length <= 64 && COMPOSER_PLACEHOLDER_LABEL_RE.test(trimmed)
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_REJECT;
+        },
+      }
+    );
+    let textNode = walker.nextNode();
+    while (textNode && hints.length < 12) {
+      const el = textNode.parentElement;
+      if (el && !el.closest?.(PLACEHOLDER_WALK_SKIP_SEL)) {
+        hints.push(el);
+      }
+      textNode = walker.nextNode();
+    }
+  };
+
+  for (const wRoot of walkRoots) {
+    if (hints.length >= 12) break;
+    collectHintsFrom(wRoot);
+  }
+  // If no primaryColumn/main exists (e.g. stripped shell page with only a non-empty #layers toast), fall back to document.body
+  if (
+    scope === document &&
+    hints.length === 0 &&
+    !hasMainRoot &&
+    document.body &&
+    !walkRoots.includes(document.body)
+  ) {
+    collectHintsFrom(document.body);
+  }
+
   const found = [];
   const seen = new Set();
 
@@ -153,29 +334,50 @@ function findComposerFromPlaceholder(root) {
     if (!start) return;
     let node = start;
     for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
-      const editable = node.querySelector?.(
-        '[contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'
+      if (scope !== document && node !== scope && !scope.contains?.(node)) break;
+      const tag = node.tagName;
+      if (
+        tag === "BODY" ||
+        tag === "HTML" ||
+        tag === "MAIN" ||
+        tag === "SECTION" ||
+        tag === "ARTICLE" ||
+        tag === "ASIDE" ||
+        tag === "NAV" ||
+        node.getAttribute?.("data-testid") === "primaryColumn" ||
+        node.getAttribute?.("data-testid") === "sidebarColumn"
+      ) {
+        break;
+      }
+      const editables = node.querySelectorAll?.(
+        '[contenteditable="true"], [contenteditable="plaintext-only"], textarea'
       );
-      if (!editable || seen.has(editable)) continue;
-      if (isDmOrNonReplySurface(editable) || isGrokSurface(editable)) continue;
-      seen.add(editable);
-      found.push(editable);
-      return;
+      if (editables && editables.length > 0) {
+        for (const editable of editables) {
+          if (!editable || seen.has(editable) || editable.contains(start)) continue;
+          if (scope !== document && !scope.contains?.(editable)) continue;
+          if (!isEligiblePlaceholderEditable(editable)) continue;
+          seen.add(editable);
+          placeholderComposerBoxes.add(editable);
+          found.push(editable);
+          return;
+        }
+      }
+      if (node === scope) break;
     }
   };
 
   hints.forEach(consider);
-  buttons.forEach((button) => consider(button.parentElement));
   return found;
 }
 
-function queryComposerBoxes(root) {
-  if (/^\/messages(\/|$)|\/i\/grok|\/grok/i.test(location.pathname)) return [];
+function queryComposerBoxes(root, allowPlaceholderWalk = true) {
+  if (/^\/messages(\/|$)/i.test(location.pathname) || isGrokChatRoute()) return [];
   const scope = root && (root.querySelectorAll || root instanceof ShadowRoot) ? root : document;
   if (!hasAnyComposerHintInDom(scope)) return [];
   const nodes = queryDeep(
     scope,
-    `${COMPOSER_SELECTOR}, [data-testid^="tweetTextarea"] [contenteditable="true"], [data-testid*="tweetTextarea"] [contenteditable]`
+    `${COMPOSER_SELECTOR}, [data-testid^="tweetTextarea"] [contenteditable="true"], [data-testid*="tweetTextarea"] [contenteditable], textarea`
   );
   const found = [];
   const seen = new Set();
@@ -185,17 +387,26 @@ function queryComposerBoxes(root) {
     seen.add(node);
     found.push(node);
   }
-  // Only fall back to full TreeWalker scan when standard selectors found nothing
-  if (found.length === 0) {
+  // Run placeholder TreeWalker whenever allowPlaceholderWalk is true so a bare modal composer is found even alongside a standard timeline composer
+  if (allowPlaceholderWalk) {
     for (const node of findComposerFromPlaceholder(scope)) {
       if (seen.has(node)) continue;
-      if (isDmOrNonReplySurface(node) || isGrokSurface(node)) continue;
+      if (!isEligiblePlaceholderEditable(node)) continue;
       seen.add(node);
+      placeholderComposerBoxes.add(node);
       found.push(node);
     }
   }
   return found;
 }
+
+function isPlaceholderDiscoveredBox(el) {
+  if (!el || !el.isConnected) return false;
+  if (!placeholderComposerBoxes.has(el)) return false;
+  return isEligiblePlaceholderEditable(el);
+}
+
+let domDirtySinceLastScan = true;
 
 function isExtensionNode(node) {
   if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
@@ -239,7 +450,23 @@ function hasRelevantDomMutation(mutations) {
         continue;
       }
 
-      const activeEditor = target.closest?.(COMPOSER_SELECTOR);
+      let activeEditor = target.closest?.(COMPOSER_SELECTOR);
+      if (!activeEditor) {
+        let cur = target;
+        for (let d = 0; cur && d < 14; d += 1, cur = cur.parentElement) {
+          if (placeholderComposerBoxes.has(cur)) {
+            activeEditor = cur;
+            break;
+          }
+          if (
+            cur.tagName === "BODY" ||
+            cur.tagName === "MAIN" ||
+            cur.getAttribute?.("role") === "dialog"
+          ) {
+            break;
+          }
+        }
+      }
       if (activeEditor) {
         const existingBtn = boxButtonMap.get(activeEditor);
         if (existingBtn && existingBtn.isConnected) continue;
@@ -255,7 +482,7 @@ function scheduleReplyBoxScan() {
   observerDebounceTimer = setTimeout(() => {
     observerDebounceTimer = null;
     if (isInsertingText) return;
-    if (typeof requestAnimationFrame === "function") {
+    if (typeof requestAnimationFrame === "function" && !document.hidden) {
       if (observerRafId) cancelAnimationFrame(observerRafId);
       observerRafId = requestAnimationFrame(() => {
         observerRafId = null;
@@ -270,6 +497,7 @@ function scheduleReplyBoxScan() {
 const observer = new MutationObserver((mutations) => {
   if (isInsertingText) return;
   if (!hasRelevantDomMutation(mutations)) return;
+  domDirtySinceLastScan = true;
   scheduleReplyBoxScan();
 });
 
@@ -738,6 +966,15 @@ const SETTINGS_KEYS = [
   "_storageV2",
 ];
 let usingLocalStorageV2 = false;
+let settingsVersion = 0;
+let settingsLoadInFlight = null;
+const settingsDirtyKeysDuringLoad = new Set();
+// Sync-area dirty keys are tracked SEPARATELY: a legacy sync purge must never block authoritative local v2 values
+const syncDirtyKeysDuringLoad = new Set();
+
+function hasValidProfilesList(arr) {
+  return Array.isArray(arr) && arr.some((p) => p && typeof p === "object");
+}
 
 function normalizeBaseUrl(raw) {
   let v = String(raw || "").trim();
@@ -755,33 +992,38 @@ function clampTimeoutSec(value) {
   return Math.min(Math.max(Math.round(t), 5), 180);
 }
 
-function applyStorageData(data) {
+function applyStorageData(data, { allowUndefinedReset = false, skipKeys = null } = {}) {
   if (!data) return;
-  if (data._storageV2 === true) {
-    usingLocalStorageV2 = true;
+  const shouldApply = (k) =>
+    Object.prototype.hasOwnProperty.call(data, k) &&
+    !(skipKeys && skipKeys.has(k)) &&
+    (allowUndefinedReset || data[k] !== undefined);
+
+  if (shouldApply("_storageV2")) {
+    usingLocalStorageV2 = data._storageV2 === true;
   }
-  if (data.baseUrl !== undefined) {
+  if (shouldApply("baseUrl")) {
     settingsCache.baseUrl = normalizeBaseUrl(data.baseUrl || DEFAULT_BASE_URL);
   }
-  if (data.apiKey !== undefined) {
+  if (shouldApply("apiKey")) {
     settingsCache.apiKey = data.apiKey || "";
   }
-  if (data.model !== undefined) {
+  if (shouldApply("model")) {
     settingsCache.model = data.model || DEFAULT_MODEL;
   }
-  if (data.prompt !== undefined) {
-    settingsCache.prompt = data.prompt;
+  if (shouldApply("prompt")) {
+    settingsCache.prompt = data.prompt !== undefined ? data.prompt : DEFAULT_PROMPT;
   }
-  if (data.timeout !== undefined) {
+  if (shouldApply("timeout")) {
     settingsCache.timeout = clampTimeoutSec(data.timeout);
   }
-  if (data.visionMode !== undefined) {
+  if (shouldApply("visionMode")) {
     settingsCache.visionMode = data.visionMode !== false;
   }
-  if (data.translationPreview !== undefined) {
+  if (shouldApply("translationPreview")) {
     settingsCache.translationPreview = data.translationPreview !== false;
   }
-  if (data.shortcutEnabled !== undefined) {
+  if (shouldApply("shortcutEnabled")) {
     settingsCache.shortcutEnabled = data.shortcutEnabled !== false;
   }
 }
@@ -803,71 +1045,156 @@ function readStorageArea(area, keys) {
   });
 }
 
-async function loadSettings() {
-  try {
-    const localData = await readStorageArea("local", SETTINGS_KEYS);
-    let source = null;
+function loadSettings() {
+  if (settingsLoadInFlight) return settingsLoadInFlight;
 
-    if (
-      localData &&
-      (localData._storageV2 === true ||
-        localData.apiKey !== undefined ||
-        localData.baseUrl !== undefined)
-    ) {
-      usingLocalStorageV2 = true;
-      source = localData;
-    } else {
-      const syncData = await readStorageArea("sync", SETTINGS_KEYS);
-      source = syncData || localData || {};
+  const startVersion = settingsVersion;
+  settingsDirtyKeysDuringLoad.clear();
+  syncDirtyKeysDuringLoad.clear();
+
+  settingsLoadInFlight = (async () => {
+    try {
+      const readKeys = [...SETTINGS_KEYS, "profiles"];
+      const localData = await readStorageArea("local", readKeys);
+      let source = null;
+
+      // Never lock settingsLoaded=true on transient chrome.storage.local failure (would cache empty apiKey forever)
+      if (localData === null) {
+        return settingsCache;
+      }
+
+      const hasLocalV2 = Boolean(
+        localData._storageV2 === true ||
+          hasValidProfilesList(localData.profiles) ||
+          Boolean(localData.apiKey)
+      );
+
+      if (hasLocalV2) {
+        usingLocalStorageV2 = true;
+        source = localData;
+      } else {
+        const syncData = await readStorageArea("sync", readKeys);
+        // Never lock settingsLoaded=true on transient chrome.storage.sync read failure for legacy v1 users
+        if (syncData === null && chrome.storage?.sync) {
+          return settingsCache;
+        }
+        const merged = {};
+        if (syncData) {
+          for (const k of readKeys) {
+            if (Object.prototype.hasOwnProperty.call(syncData, k) && syncData[k] !== undefined) {
+              merged[k] = syncData[k];
+            }
+          }
+        }
+        for (const k of readKeys) {
+          if (!Object.prototype.hasOwnProperty.call(localData, k) || localData[k] === undefined) continue;
+          if (k === "apiKey" && !localData.apiKey && merged.apiKey) continue;
+          if (k === "profiles" && !hasValidProfilesList(localData.profiles) && hasValidProfilesList(merged.profiles)) {
+            continue;
+          }
+          merged[k] = localData[k];
+        }
+        source = merged;
+      }
+
+      // Preserve any fresher values delivered by storage.onChanged while this async load was in flight
+      // NEVER clobber usingLocalStorageV2 back to false once promoted by local v2 data (prevents sync-removal events from wiping local keys)
+      // With local v2 data, ONLY local-area changes are fresher — sync events (legacy purge / Chrome Sync) must not skip local keys
+      let skipKeys = null;
+      if (settingsVersion !== startVersion) {
+        if (hasLocalV2) {
+          skipKeys = settingsDirtyKeysDuringLoad;
+        } else {
+          const effectiveSyncDirty = [...syncDirtyKeysDuringLoad].filter(
+            (k) => !Object.prototype.hasOwnProperty.call(localData, k) || localData[k] === undefined
+          );
+          skipKeys = new Set([...settingsDirtyKeysDuringLoad, ...effectiveSyncDirty]);
+        }
+      }
+      applyStorageData(
+        {
+          baseUrl: source.baseUrl || DEFAULT_BASE_URL,
+          apiKey: source.apiKey || "",
+          model: source.model || DEFAULT_MODEL,
+          prompt: source.prompt !== undefined ? source.prompt : DEFAULT_PROMPT,
+          timeout: clampTimeoutSec(source.timeout),
+          visionMode: source.visionMode !== false,
+          translationPreview: source.translationPreview !== false,
+          shortcutEnabled: source.shortcutEnabled !== false,
+          _storageV2: Boolean(hasLocalV2 || usingLocalStorageV2 || source._storageV2 === true),
+        },
+        { skipKeys }
+      );
+      settingsLoaded = true;
+    } catch (e) {} finally {
+      settingsLoadInFlight = null;
+      settingsDirtyKeysDuringLoad.clear();
+      syncDirtyKeysDuringLoad.clear();
     }
+    return settingsCache;
+  })();
 
-    applyStorageData({
-      baseUrl: source.baseUrl || DEFAULT_BASE_URL,
-      apiKey: source.apiKey || "",
-      model: source.model || DEFAULT_MODEL,
-      prompt: source.prompt !== undefined ? source.prompt : DEFAULT_PROMPT,
-      timeout: source.timeout,
-      visionMode: source.visionMode !== false,
-      translationPreview: source.translationPreview !== false,
-      shortcutEnabled: source.shortcutEnabled !== false,
-      _storageV2: source._storageV2 === true,
-    });
-    settingsLoaded = true;
-  } catch (e) {}
-  return settingsCache;
+  return settingsLoadInFlight;
 }
 
 try {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local") {
-      const relevant = SETTINGS_KEYS.some((k) => Object.prototype.hasOwnProperty.call(changes, k));
+      const relevant =
+        SETTINGS_KEYS.some((k) => Object.prototype.hasOwnProperty.call(changes, k)) ||
+        Object.prototype.hasOwnProperty.call(changes, "profiles");
       if (!relevant) return;
+      settingsVersion += 1;
       const patch = {};
       for (const key of SETTINGS_KEYS) {
         if (Object.prototype.hasOwnProperty.call(changes, key)) {
           patch[key] = changes[key].newValue;
+          if (settingsLoadInFlight) settingsDirtyKeysDuringLoad.add(key);
         }
       }
-      usingLocalStorageV2 = true;
-      applyStorageData(patch);
+      applyStorageData(patch, { allowUndefinedReset: true });
+      // Promote usingLocalStorageV2 AFTER applyStorageData so concurrent _storageV2 removal doesn't undo active apiKey/profiles promotion
+      if (
+        changes._storageV2?.newValue === true ||
+        Boolean(changes.apiKey?.newValue) ||
+        hasValidProfilesList(changes.profiles?.newValue)
+      ) {
+        usingLocalStorageV2 = true;
+        if (settingsLoadInFlight) settingsDirtyKeysDuringLoad.add("_storageV2");
+      }
       return;
     }
     if (area === "sync" && !usingLocalStorageV2) {
+      const relevant = SETTINGS_KEYS.some((k) => Object.prototype.hasOwnProperty.call(changes, k));
+      if (!relevant) return;
+      settingsVersion += 1;
       const patch = {};
-      for (const key of Object.keys(changes)) {
-        patch[key] = changes[key].newValue;
+      for (const key of SETTINGS_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(changes, key)) {
+          patch[key] = changes[key].newValue;
+          if (settingsLoadInFlight) syncDirtyKeysDuringLoad.add(key);
+        }
       }
-      applyStorageData(patch);
+      applyStorageData(patch, { allowUndefinedReset: true });
     }
   });
 } catch (e) {}
 
 function buildEndpoint(baseUrl) {
-  let url = normalizeBaseUrl(baseUrl || DEFAULT_BASE_URL);
-  if (!/\/chat\/completions(\?.*)?$/i.test(url)) {
-    url += "/chat/completions";
+  const normalized = normalizeBaseUrl(baseUrl || DEFAULT_BASE_URL);
+  try {
+    const u = new URL(normalized);
+    const cleanPath = u.pathname.replace(/\/+$/, "");
+    u.pathname = /\/chat\/completions$/i.test(cleanPath)
+      ? cleanPath
+      : `${cleanPath}/chat/completions`;
+    return u.toString();
+  } catch (e) {
+    if (!/\/chat\/completions(\?.*)?$/i.test(normalized)) {
+      return normalized + "/chat/completions";
+    }
+    return normalized;
   }
-  return url;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -918,7 +1245,7 @@ function extractNodeTextWithEmojis(el) {
 }
 
 const REPLYING_TO_RE =
-  /^(?:Replying to|Membalas|返信先|回复|回覆|Respondiendo a|En respuesta a|Respondendo a|Em resposta a|En réponse à|Antwort an|В ответ)|님에게 보내는 답글|yanıt olarak/i;
+  /^(?:Replying to|Membalas|返信先|回复|回覆|Respondiendo a|En respuesta a|Respondendo a|Em resposta a|En réponse à|Antwort an|In risposta a|В ответ|ردًا على|ردا على|الرد على|กำลังตอบกลับ|ตอบกลับ|Đang trả lời|Trả lời)|님에게 보내는 답글|yanıt olarak/i;
 
 function matchesExclude(el, excludeScope) {
   if (!el || !excludeScope) return false;
@@ -927,22 +1254,67 @@ function matchesExclude(el, excludeScope) {
   return false;
 }
 
+// A genuine (quoted) post always carries an identity marker; a user's draft upload / GIF never does
+const POST_IDENTITY_MARKER_SEL =
+  '[data-testid="User-Name"], [data-testid="tweetText"], [data-testid="quoteTweet"], article, time, a[href*="/status/"]';
+
+const COMPOSER_MEDIA_REMOVE_SEL = [
+  '[data-testid="removeMediaButton"]',
+  '[data-testid*="removeMedia" i]',
+  '[data-testid*="editMedia" i]',
+  ...["remove", "hapus", "削除", "移除", "제거", "eliminar", "quitar", "supprimer", "retirer", "entfernen", "remover", "rimuovi", "kaldır", "удалить", "إزالة", "ลบ", "xóa", "gỡ"].flatMap(
+    (w) => [`button[aria-label*="${w}" i]`, `[role="button"][aria-label*="${w}" i]`]
+  ),
+].join(", ");
+
+function hasPostIdentityOutsideCard(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return false;
+  return [...root.querySelectorAll(POST_IDENTITY_MARKER_SEL)].some(
+    (node) => !node.closest?.('[data-testid^="card"]') || Boolean(node.closest?.('[data-testid="cardPoll"]'))
+  );
+}
+
 function isComposerMediaAttachment(el) {
   if (!el || typeof el.closest !== "function") return false;
   const attach = el.closest('[data-testid="attachments"]');
   if (!attach) return false;
+  const postHost = attach.closest('article, [data-testid="tweet"]');
+  const composerSel =
+    '[data-testid^="tweetTextarea"], [contenteditable="true"], [contenteditable="plaintext-only"], textarea';
+  // Normal timeline/thread <article> with no inline composer inside it: never misclassify its photos via aria-label substrings
+  if (postHost && !postHost.querySelector?.(composerSel)) {
+    return false;
+  }
   // A quoted post inside a Quote Modal has User-Name / tweetText / quoteTweet; a user's draft upload has a Remove button
   if (attach.querySelector('[data-testid="User-Name"], [data-testid="tweetText"], [data-testid="quoteTweet"]')) {
     return false;
   }
-  if (
-    attach.querySelector(
-      '[data-testid="removeMediaButton"], button[aria-label*="Remove"], button[aria-label*="Hapus"], button[aria-label*="削除"], button[aria-label*="移除"], button[aria-label*="제거"]'
-    )
-  ) {
-    return true;
+  try {
+    if (attach.querySelector(COMPOSER_MEDIA_REMOVE_SEL)) return true;
+  } catch (e) {
+    if (attach.querySelector('[data-testid="removeMediaButton"], button[aria-label*="Remove"]')) return true;
   }
-  return Boolean(attach.querySelector('img[src^="blob:"]'));
+  if (attach.querySelector('img[src^="blob:"]')) return true;
+  // GIF-picker / uploaded media with no post identity outside cards is the user's own draft media ONLY when below the composer
+  if (hasPostIdentityOutsideCard(attach)) return false;
+  if (postHost) return false;
+  let cur = attach.parentElement;
+  for (let d = 0; cur && d < 6; d += 1, cur = cur.parentElement) {
+    if (cur.tagName === "BODY" || cur.tagName === "MAIN") break;
+    const comp = cur.querySelector?.(composerSel);
+    if (comp) {
+      return isNodeBelowBox(attach, comp);
+    }
+    if (hasPostIdentityOutsideCard(cur)) return false;
+    if (cur.matches?.('[role="dialog"], dialog, [aria-modal="true"], [data-testid="cellInnerDiv"]')) break;
+  }
+  return false;
+}
+
+function isScreenReaderHidden(el) {
+  if (!el || typeof el.getBoundingClientRect !== "function") return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.width <= 2 && r.height > 0 && r.height <= 2;
 }
 
 function findComposerScope(replyBox, scopeRoot) {
@@ -951,8 +1323,12 @@ function findComposerScope(replyBox, scopeRoot) {
       '[data-testid="tweetTextarea_0RichTextInputContainer"], [data-testid^="tweetTextarea"], .DraftEditor-root'
     ) || replyBox;
   if (!replyBox) return innerWrap;
-  // Climb to composer wrapper containing the editor + submit button + draft media previews,
-  // stopping before the dialog or any post <article> / [data-testid="tweetText"]
+
+  const boxRect = replyBox.getBoundingClientRect?.();
+  const hasLiveBoxRect = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+
+  // Climb within the composer box/toolbar (do NOT stop prematurely on composer's own avatar link `a[href^="/"]`),
+  // while stopping before outer post markers, quote attachments, or ancestors extending far above replyBox
   let node = innerWrap?.parentElement || replyBox.parentElement;
   let best = innerWrap;
   for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
@@ -967,7 +1343,46 @@ function findComposerScope(replyBox, scopeRoot) {
     ) {
       break;
     }
-    if (node.querySelector?.('article, [data-testid="tweetText"], [data-testid="User-Name"]')) {
+    if (
+      node.querySelector?.(
+        'article, [data-testid="tweetText"], [data-testid="User-Name"], time, a[href*="/status/"], [data-testid="quoteTweet"], [data-testid="attachments"]'
+      )
+    ) {
+      break;
+    }
+    if (hasLiveBoxRect && typeof node.getBoundingClientRect === "function") {
+      const nodeRect = node.getBoundingClientRect();
+      if (nodeRect.height > 0 && nodeRect.top < boxRect.top - 56) {
+        break;
+      }
+    }
+    // Check sibling/non-innerWrap elements (including <button>/<a> banners, >6-child multi-recipient banners, and direct text+<a> nodes) so a >200-char draft never swallows "Replying to @..."
+    const hasReplyingToSibling =
+      [...(node.querySelectorAll?.("span, div, p, button, a") || [])].some((ch) => {
+        if (ch === innerWrap || innerWrap?.contains?.(ch) || ch.contains?.(innerWrap)) return false;
+        if (ch.closest?.('[data-testid^="tweetButton"], [data-testid="toolBar"]')) return false;
+        if (ch.children && ch.children.length > 24) return false;
+        const t = cleanText(ch.textContent || "");
+        return Boolean(t && t.length < 220 && REPLYING_TO_RE.test(t) && /@[A-Za-z0-9_]{1,15}/.test(t));
+      }) ||
+      (() => {
+        const directParts = [];
+        for (const cn of node.childNodes || []) {
+          if (cn === innerWrap || cn.contains?.(innerWrap) || innerWrap?.contains?.(cn)) continue;
+          if (cn.nodeType === Node.ELEMENT_NODE && cn.closest?.('[data-testid^="tweetButton"], [data-testid="toolBar"]')) {
+            continue;
+          }
+          if (cn.nodeType === Node.TEXT_NODE || cn.tagName === "A" || cn.tagName === "SPAN") {
+            const part = cleanText(cn.textContent || "");
+            if (part) directParts.push(part);
+          }
+        }
+        const directText = cleanText(directParts.join(" "));
+        return Boolean(
+          directText && directText.length < 220 && REPLYING_TO_RE.test(directText) && /@[A-Za-z0-9_]{1,15}/.test(directText)
+        );
+      })();
+    if (hasReplyingToSibling) {
       break;
     }
     best = node;
@@ -978,18 +1393,60 @@ function findComposerScope(replyBox, scopeRoot) {
   return best || innerWrap;
 }
 
+const MODAL_COMPOSER_CHROME_SEL =
+  '[data-testid^="tweetTextarea"], [data-testid*="tweetTextarea"], .DraftEditor-root, [data-testid="toolBar"], [data-testid="unsentButton"], [data-testid="addButton"], [data-testid="scheduleOption"], [data-testid="scheduledTweetBadge"]';
+
+function buildModalComposerExcluder(replyBox, composerWrap, mode = "reply") {
+  const boxRect = replyBox?.getBoundingClientRect?.();
+  const hasLiveRect = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+
+  return (el) => {
+    if (!el) return true;
+    if (el === replyBox || replyBox?.contains?.(el)) return true;
+    if (matchesExclude(el, composerWrap)) return true;
+    if (el.closest?.(MODAL_COMPOSER_CHROME_SEL)) return true;
+    if (isComposerMediaAttachment(el)) return true;
+    if (hasLiveRect && isScreenReaderHidden(el)) return true;
+    // In Reply Mode, the target post is always ABOVE replyBox; anything strictly at/below replyBox is composer UI
+    if (mode !== "quote" && hasLiveRect && !el.contains?.(replyBox) && typeof el.getBoundingClientRect === "function") {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.top >= boxRect.top - 4) {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
 function parseUserBlock(root, excludeScope) {
   if (!root) return { name: "", handle: "" };
   const userNodes = [...root.querySelectorAll('[data-testid="User-Name"]')];
   const userEl = userNodes.find((el) => !matchesExclude(el, excludeScope));
   if (userEl) {
     const raw = cleanText(userEl.innerText || userEl.textContent || "");
-    const handleMatch = raw.match(/@([A-Za-z0-9_]{1,15})/);
-    const handle = handleMatch ? "@" + handleMatch[1] : "";
-    const name = raw
-      .replace(/@([A-Za-z0-9_]+).*$/, "")
-      .replace(/[·•].*$/, "")
-      .trim();
+    const beforeDot = raw.split(/[·•]/)[0] || raw;
+    // Prefer a standalone "@handle" leaf link/span (avoids picking an affiliation handle inside display name like "Alice @AcmeLabs @alice_real")
+    let handle = "";
+    const handleEls = userEl.querySelectorAll("a, span");
+    for (const hEl of handleEls) {
+      if (hEl.children && hEl.children.length > 0) continue;
+      const ht = cleanText(hEl.textContent || "");
+      if (/^@[A-Za-z0-9_]{1,15}$/.test(ht)) {
+        handle = ht;
+      }
+    }
+    if (!handle) {
+      const allMatches = beforeDot.match(/@[A-Za-z0-9_]{1,15}/g);
+      handle = allMatches && allMatches.length > 0 ? allMatches[allMatches.length - 1] : "";
+    }
+    let name = beforeDot;
+    if (handle) {
+      const lastIdx = name.lastIndexOf(handle);
+      if (lastIdx >= 0) {
+        name = name.slice(0, lastIdx);
+      }
+    }
+    name = name.replace(/[·•].*$/, "").trim();
     if (name || handle) return { name, handle };
   }
 
@@ -998,6 +1455,7 @@ function parseUserBlock(root, excludeScope) {
   for (const a of links) {
     if (matchesExclude(a, excludeScope)) continue;
     if (a.closest?.('[data-testid^="card"], [role="group"], nav, [data-testid="tweetText"]')) continue;
+    if (typeof isInsideReplyingToBanner === "function" && isInsideReplyingToBanner(a)) continue;
     const t = cleanText(a.textContent || "");
     if (/^@[A-Za-z0-9_]{1,15}$/.test(t)) {
       const parentText = cleanText(a.parentElement?.parentElement?.textContent || "");
@@ -1015,12 +1473,22 @@ function parseUserBlock(root, excludeScope) {
 const FALLBACK_BODY_EXCLUDE_SELECTOR = [
   '[data-testid="User-Name"]',
   '[data-testid^="Tweet-User-Avatar"]',
-  '[data-testid="UserAvatar-Container"]',
+  '[data-testid^="UserAvatar-Container"]',
   '[data-testid^="card"]',
   '[data-testid="cardPoll"]',
   '[data-testid="birdwatch-pivot"]',
   '[data-testid="birdwatch-note"]',
   '[data-testid="sidebarColumn"]',
+  '[data-testid="toolBar"]',
+  '[data-testid="app-bar-close"]',
+  '[data-testid="unsentButton"]',
+  '[data-testid="modal-header"]',
+  "#modal-header",
+  '[role="heading"]',
+  '[aria-hidden="true"]',
+  "h1",
+  "h2",
+  "h3",
   '[role="group"]',
   "nav",
   "header",
@@ -1036,11 +1504,13 @@ const FALLBACK_BODY_EXCLUDE_SELECTOR = [
   ".x-ai-toast-host",
 ].join(", ");
 
-function isNonBodyUiLine(text, authorName = "", authorHandle = "") {
+function isNonBodyUiLine(text, authorName = "", authorHandle = "", allowShort = false) {
   const v = cleanText(text);
   if (!v) return true;
-  const minLen = NON_LATIN_SCRIPT_RE.test(v) ? 2 : 4;
-  if (v.length < minLen) return true;
+  if (!allowShort) {
+    const minLen = NON_LATIN_SCRIPT_RE.test(v) ? 2 : 4;
+    if (v.length < minLen) return true;
+  }
 
   const low = v.toLowerCase();
   const cleanAuthorName = cleanText(authorName).toLowerCase();
@@ -1052,7 +1522,7 @@ function isNonBodyUiLine(text, authorName = "", authorHandle = "") {
   }
 
   if (
-    /^(replying to|membalas|post your reply|what.?s happening|reply|post|quote|drafts|relevant|most relevant|most recent|most liked|everyone can reply|who can reply\??|promoted|ad|balas|posting|kutip|返信|ポスト|回复|回覆|답글|게시|responder|répondre|antworten)$/i.test(
+    /^(replying to|membalas|post your reply|what.?s happening|create post|buat postingan|compose post|new post|add another post|add a comment|tambahkan komentar|reply|post|quote|drafts|relevant|most relevant|most recent|most liked|everyone can reply|who can reply\??|promoted|ad|balas|posting|kutip|返信|ポスト|ポストを作成|回复|回覆|发帖|답글|게시|게시물 작성|responder|répondre|antworten)$/i.test(
       v
     )
   ) {
@@ -1119,7 +1589,7 @@ function extractFallbackBodyText(root, excludeScope, authorInfo = {}) {
   const blockCandidates = [
     ...root.querySelectorAll('div[dir="auto"], p[dir="auto"], div[lang], p'),
   ].filter((el) => {
-    if (isExcludedSubtree(el, excludeScope) || isInsideComposer(el)) return false;
+    if (isExcludedSubtree(el, excludeScope) || isInsideComposer(el) || isScreenReaderHidden(el)) return false;
     if (el.tagName === "HTML" || el.tagName === "BODY") return false;
     return true;
   });
@@ -1136,9 +1606,23 @@ function extractFallbackBodyText(root, excludeScope, authorInfo = {}) {
     if (isNonBodyUiLine(t, authorName, authorHandle)) continue;
     paragraphs.push(t);
     if (!detectedLang) {
-      const l = String(el.getAttribute("lang") || "").trim().toLowerCase();
-      if (l && !/^(und|zxx|qme|qht|qct|qam|art)$/.test(l)) {
-        detectedLang = l;
+      // Bounded lang lookup: never climb past root/article, and never read dialog/main (UI-locale) wrappers
+      let langHost = null;
+      for (let cur = el; cur && cur.tagName !== "HTML" && cur.tagName !== "BODY"; cur = cur.parentElement) {
+        if (cur !== el && (cur.tagName === "DIALOG" || cur.tagName === "MAIN" || cur.getAttribute?.("role") === "dialog")) {
+          break;
+        }
+        if (cur.hasAttribute?.("lang")) {
+          langHost = cur;
+          break;
+        }
+        if (cur === root || cur.tagName === "ARTICLE") break;
+      }
+      if (langHost) {
+        const l = String(langHost.getAttribute("lang") || "").trim().toLowerCase();
+        if (l && !/^(und|zxx|qme|qht|qct|qam|art)$/.test(l)) {
+          detectedLang = l;
+        }
       }
     }
   }
@@ -1158,7 +1642,7 @@ function extractFallbackBodyText(root, excludeScope, authorInfo = {}) {
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
-    if (isExcludedSubtree(node, excludeScope) || isInsideComposer(node)) return;
+    if (isExcludedSubtree(node, excludeScope) || isInsideComposer(node) || isScreenReaderHidden(node)) return;
     if (node.tagName === "IMG" && node.alt) {
       walkPieces.push(node.alt);
       return;
@@ -1201,7 +1685,7 @@ function findQuoteContainer(article, excludeScope = null) {
     const hasUser = Boolean(link.querySelector('[data-testid="User-Name"]'));
     const hasBody = Boolean(
       link.querySelector(
-        '[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"]'
+        '[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="cardPoll"], [data-testid^="card"], time, video, img[src*="pbs.twimg.com/"]'
       )
     );
     if (hasUser && hasBody) return link;
@@ -1264,7 +1748,13 @@ function extractCardSummary(root, excludeScope) {
     '[data-testid="card.layoutLarge.detail"], [data-testid="card.layoutSmall.detail"], [data-testid="card.wrapper"], [data-testid^="card"]'
   );
   for (const card of cards) {
-    if (card.getAttribute("data-testid") === "cardPoll") continue;
+    if (
+      card.getAttribute("data-testid") === "cardPoll" ||
+      card.closest?.('[data-testid="cardPoll"]') ||
+      card.querySelector?.('[data-testid="cardPoll"]')
+    ) {
+      continue;
+    }
     if (matchesExclude(card, excludeScope)) continue;
     const cardText = extractNodeTextWithEmojis(card);
     if (cardText && cardText.length > 8) {
@@ -1303,7 +1793,7 @@ function extractImageAlt(root, excludeScope) {
   const alts = [];
   for (const img of imgs) {
     if (matchesExclude(img, excludeScope) || isComposerMediaAttachment(img)) continue;
-    if (img.closest('[data-testid^="Tweet-User-Avatar"], [data-testid="UserAvatar-Container"]')) {
+    if (img.closest('[data-testid^="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"]')) {
       continue;
     }
     const src = String(img.getAttribute("src") || "").toLowerCase();
@@ -1374,7 +1864,7 @@ function extractImageUrls(root, excludeScope, maxCount = 4) {
     if (!el) return true;
     if (matchesExclude(el, excludeScope)) return true;
     if (isComposerMediaAttachment(el)) return true;
-    if (el.closest?.('[data-testid^="Tweet-User-Avatar"], [data-testid="UserAvatar-Container"]')) {
+    if (el.closest?.('[data-testid^="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"]')) {
       return true;
     }
     return false;
@@ -1443,12 +1933,17 @@ function detectMediaType(root, excludeScope, pollOptions, articleTitle) {
   return "";
 }
 
+const REPLY_TO_EXCLUDED_SEL =
+  '[data-testid="tweetText"], [contenteditable="true"], [contenteditable="plaintext-only"], [data-testid^="tweetTextarea"], [data-testid*="tweetTextarea"], .DraftEditor-root, textarea';
+
 function extractReplyTo(root, excludeScope = null) {
   if (!root || typeof root.querySelectorAll !== "function") return "";
   const walker = root.querySelectorAll("span, div");
   for (const el of walker) {
     if (matchesExclude(el, excludeScope)) continue;
-    if (el.closest?.('[data-testid="tweetText"]')) continue;
+    if (el.closest?.(REPLY_TO_EXCLUDED_SEL) || el.querySelector?.(REPLY_TO_EXCLUDED_SEL)) {
+      continue;
+    }
     if (el.children.length > 6) continue;
     const t = cleanText(el.innerText || el.textContent || "");
     if (REPLYING_TO_RE.test(t) && t.length < 160 && /@[A-Za-z0-9_]{1,15}/.test(t)) {
@@ -1456,6 +1951,47 @@ function extractReplyTo(root, excludeScope = null) {
     }
   }
   return "";
+}
+
+// Links inside these hosts point at OTHER posts (embedded URLs, quoted tweets, link cards, Community Notes, X Article bodies)
+const EMBEDDED_STATUS_LINK_HOST_SEL =
+  '[data-testid="tweetText"], [data-testid="quoteTweet"], [data-testid^="card"], [data-testid="birdwatch-pivot"], [data-testid="birdwatch-note"], [data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"]';
+
+function extractPostStatusId(root, excludeScope = null) {
+  if (!root || typeof root.querySelectorAll !== "function") return "";
+  const links = root.querySelectorAll('a[href*="/status/"]');
+  let fallbackId = "";
+  for (const a of links) {
+    if (matchesExclude(a, excludeScope)) continue;
+    const embeddedHost = a.closest?.(EMBEDDED_STATUS_LINK_HOST_SEL);
+    if (embeddedHost && embeddedHost !== root && (typeof root.contains !== "function" || root.contains(embeddedHost))) {
+      continue;
+    }
+    // Skip nested quote-card div[role="link"] blocks inside an outer post
+    const quoteLinkHost = a.closest?.('div[role="link"]');
+    if (
+      quoteLinkHost &&
+      quoteLinkHost !== root &&
+      (typeof root.contains !== "function" || root.contains(quoteLinkHost)) &&
+      quoteLinkHost.querySelector?.('[data-testid="User-Name"]')
+    ) {
+      continue;
+    }
+    const href = String(a.getAttribute("href") || "");
+    const m = href.match(/\/status\/(\d+)/);
+    if (!m || !m[1]) continue;
+    if (a.querySelector?.("time")) return m[1];
+    // Fallback from canonical relative or absolute X permalinks ("/alice/status/123", "/i/web/status/123", "https://x.com/alice/status/123/photo/1")
+    if (
+      !fallbackId &&
+      /^(?:https?:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com)?\/(?:i\/web|[A-Za-z0-9_]{1,15})\/status\/\d+(?:[/?#]|$)/i.test(
+        href
+      )
+    ) {
+      fallbackId = m[1];
+    }
+  }
+  return fallbackId;
 }
 
 function extractDomLang(primaryNode, root, excludeScope) {
@@ -1470,26 +2006,71 @@ function extractDomLang(primaryNode, root, excludeScope) {
     if (node.tagName === "HTML" || node.tagName === "BODY") return "";
     const direct = pickValid(node.getAttribute("lang"));
     if (direct) return direct;
-    const childLang = node.querySelector?.("[lang]");
-    if (childLang && childLang.tagName !== "HTML" && childLang.tagName !== "BODY") {
-      const found = pickValid(childLang.getAttribute("lang"));
-      if (found) return found;
+
+    // Inspect node's own descendants BEFORE walking ancestors (so a quoted tweet or lang="und" node with inner <span lang="ja"> doesn't inherit outer tweet's lang)
+    if (typeof node.querySelectorAll === "function") {
+      const descendants = node.querySelectorAll("[lang]");
+      for (const child of descendants) {
+        if (!child || child.tagName === "HTML" || child.tagName === "BODY") continue;
+        if (matchesExclude(child, excludeScope) || isScreenReaderHidden(child)) continue;
+        const found = pickValid(child.getAttribute("lang"));
+        if (found) return found;
+      }
+    }
+
+    // Walk strictly up parentElement chain BOUNDED by root / ARTICLE / DIALOG / MAIN
+    // An explicit lang attribute on the node itself (even "und"/"qme") is authoritative — never inherit a wrapper's lang
+    if (typeof node.hasAttribute === "function" && node.hasAttribute("lang")) return "";
+    let anc = node.parentElement;
+    while (anc && anc.tagName !== "HTML" && anc.tagName !== "BODY") {
+      if (matchesExclude(anc, excludeScope)) break;
+      // Dialog / main wrappers are page chrome (their lang is the UI locale) — stop BEFORE reading their lang
+      if (anc.tagName === "DIALOG" || anc.tagName === "MAIN" || anc.getAttribute?.("role") === "dialog") break;
+      const fromAnc = pickValid(anc.getAttribute?.("lang"));
+      if (fromAnc) return fromAnc;
+      if (anc === root || anc.tagName === "ARTICLE") break;
+      anc = anc.parentElement;
     }
     return "";
   };
 
-  const fromPrimary = readNodeLang(primaryNode);
-  if (fromPrimary) return fromPrimary;
+  if (primaryNode) {
+    return readNodeLang(primaryNode);
+  }
 
   if (root && typeof root.querySelectorAll === "function") {
-    const candidates = root.querySelectorAll(
-      '[data-testid="tweetText"][lang], [data-testid="tweetText"] [lang], [data-testid="twitterArticleRichTextView"][lang], [data-testid="longformRichTextComponent"][lang]'
-    );
-    for (const el of candidates) {
-      if (matchesExclude(el, excludeScope)) continue;
-      if (el.tagName === "HTML" || el.tagName === "BODY") continue;
-      const found = pickValid(el.getAttribute("lang"));
-      if (found) return found;
+    if (
+      root.tagName !== "HTML" &&
+      root.tagName !== "BODY" &&
+      root.tagName !== "DIALOG" &&
+      root.tagName !== "MAIN" &&
+      root.getAttribute?.("role") !== "dialog"
+    ) {
+      const rootDirect = pickValid(root.getAttribute?.("lang"));
+      if (rootDirect) return rootDirect;
+    }
+    const nonBodyHostSel =
+      '#modal-header, [role="heading"], [role="group"], h1, h2, h3, header, footer, nav, time, button, [role="button"], [data-testid="User-Name"], [data-testid^="card"], [data-testid="birdwatch-pivot"], [data-testid="birdwatch-note"], [contenteditable="true"], [contenteditable="plaintext-only"], [data-testid^="tweetTextarea"], .DraftEditor-root, textarea';
+    const passes = [
+      '[data-testid="tweetText"][lang], [data-testid="tweetText"] [lang]',
+      '[data-testid="twitterArticleRichTextView"][lang], [data-testid="longformRichTextComponent"][lang]',
+      'div[dir="auto"][lang], p[dir="auto"][lang]',
+      "div[lang], p[lang], span[lang]",
+    ];
+    for (const sel of passes) {
+      const candidates = root.querySelectorAll(sel);
+      for (const el of candidates) {
+        if (matchesExclude(el, excludeScope) || isScreenReaderHidden(el)) continue;
+        if (el.tagName === "HTML" || el.tagName === "BODY") continue;
+        if (el.closest?.(nonBodyHostSel)) continue;
+        if (typeof isInsideReplyingToBanner === "function" && isInsideReplyingToBanner(el)) continue;
+        const txt = extractNodeTextWithEmojis(el);
+        if (isNonBodyUiLine(txt, "", "")) continue;
+        const rawAttr = String(el.getAttribute("lang") || "").trim().toLowerCase();
+        if (/^(und|zxx|qme|qht|qct|qam|art)$/.test(rawAttr)) return "";
+        const found = pickValid(rawAttr);
+        if (found) return found;
+      }
     }
   }
   return "";
@@ -1499,54 +2080,169 @@ const TRANSLATED_LANG_NAME_MAP = {
   japanese: "ja",
   jepang: "ja",
   "日本語": "ja",
+  "일본어": "ja",
+  "日语": "ja",
+  "日語": "ja",
+  "日文": "ja",
   chinese: "zh-cn",
   "simplified chinese": "zh-cn",
+  "chinese simplified": "zh-cn",
+  "cina sederhana": "zh-cn",
+  "tionghoa sederhana": "zh-cn",
   "traditional chinese": "zh-tw",
+  "chinese traditional": "zh-tw",
+  "chinese traditional taiwan": "zh-tw",
+  "chinese taiwan": "zh-tw",
+  "chinese hong kong": "zh-tw",
+  "cina tradisional": "zh-tw",
+  "tionghoa tradisional": "zh-tw",
   mandarin: "zh-cn",
   tionghoa: "zh-cn",
   cina: "zh-cn",
   "中国語": "zh-cn",
+  "中国語簡体": "zh-cn",
+  "中国語簡体字": "zh-cn",
+  "簡体字中国語": "zh-cn",
+  "中国語繁体": "zh-tw",
+  "中国語繁体字": "zh-tw",
+  "中国語台湾": "zh-tw",
+  "中国語香港": "zh-tw",
+  "繁体字中国語": "zh-tw",
+  "중국어": "zh-cn",
+  "중국어간체": "zh-cn",
+  "중국어번체": "zh-tw",
+  "中文": "zh-cn",
+  "简体中文": "zh-cn",
+  "簡體中文": "zh-cn",
+  "繁体中文": "zh-tw",
+  "繁體中文": "zh-tw",
   korean: "ko",
   korea: "ko",
   "韓国語": "ko",
+  "한국어": "ko",
+  "韩语": "ko",
+  "韓語": "ko",
+  "韩文": "ko",
+  "韓文": "ko",
   indonesian: "id",
   indonesia: "id",
   "インドネシア語": "id",
+  "인도네시아어": "id",
+  "印尼语": "id",
+  "印尼語": "id",
+  "印尼文": "id",
   english: "en",
   inggris: "en",
   "英語": "en",
+  "영어": "en",
+  "英语": "en",
+  "英文": "en",
   arabic: "ar",
   arab: "ar",
+  "アラビア語": "ar",
+  "아랍어": "ar",
+  "阿拉伯语": "ar",
+  "阿拉伯語": "ar",
+  "阿拉伯文": "ar",
   russian: "ru",
   rusia: "ru",
+  "ロシア語": "ru",
+  "러시아어": "ru",
+  "俄语": "ru",
+  "俄語": "ru",
+  "俄文": "ru",
   ukrainian: "uk",
   ukraina: "uk",
+  "ウクライナ語": "uk",
+  "우크라이나어": "uk",
+  "乌克兰语": "uk",
+  "烏克蘭語": "uk",
   thai: "th",
   thailand: "th",
+  "タイ語": "th",
+  "태국어": "th",
+  "泰语": "th",
+  "泰語": "th",
+  "泰文": "th",
   hindi: "hi",
+  "ヒンディー語": "hi",
+  "힌디어": "hi",
+  "印地语": "hi",
+  "印地語": "hi",
   vietnamese: "vi",
   vietnam: "vi",
+  "ベトナム語": "vi",
+  "베트남어": "vi",
+  "越南语": "vi",
+  "越南語": "vi",
+  "越南文": "vi",
   spanish: "es",
   spanyol: "es",
+  "スペイン語": "es",
+  "스페인어": "es",
+  "西班牙语": "es",
+  "西班牙語": "es",
+  "西班牙文": "es",
   portuguese: "pt",
   portugis: "pt",
+  "ポルトガル語": "pt",
+  "포르투갈어": "pt",
+  "葡萄牙语": "pt",
+  "葡萄牙語": "pt",
+  "葡萄牙文": "pt",
   french: "fr",
   prancis: "fr",
+  "フランス語": "fr",
+  "프랑스어": "fr",
+  "法语": "fr",
+  "法語": "fr",
+  "法文": "fr",
   german: "de",
   jerman: "de",
+  "ドイツ語": "de",
+  "독일어": "de",
+  "德语": "de",
+  "德語": "de",
+  "德文": "de",
   turkish: "tr",
   turki: "tr",
+  "トルコ語": "tr",
+  "터키어": "tr",
+  "土耳其语": "tr",
+  "土耳其語": "tr",
   italian: "it",
   italia: "it",
+  "イタリア語": "it",
+  "이탈리아어": "it",
+  "意大利语": "it",
+  "意大利語": "it",
+  "義大利語": "it",
   dutch: "nl",
   belanda: "nl",
+  "オランダ語": "nl",
+  "네덜란드어": "nl",
+  "荷兰语": "nl",
+  "荷蘭語": "nl",
   polish: "pl",
   polandia: "pl",
+  "ポーランド語": "pl",
+  "폴란드어": "pl",
+  "波兰语": "pl",
+  "波蘭語": "pl",
   tagalog: "tl",
   filipino: "tl",
   malay: "ms",
   melayu: "ms",
+  "マレー語": "ms",
+  "말레이어": "ms",
+  "马来语": "ms",
+  "馬來語": "ms",
 };
+
+// Pre-sorted longest-first so "繁体字中国語" always matches before shorter suffix "中国語"
+const SORTED_NON_ASCII_TRANSLATED_LANG_ENTRIES = Object.entries(TRANSLATED_LANG_NAME_MAP)
+  .filter(([k]) => /[^\x00-\x7f]/.test(k))
+  .sort((a, b) => b[0].length - a[0].length);
 
 function extractTranslationInfo(root, excludeScope) {
   const result = { translatedFromLang: "", isAutoTranslated: false };
@@ -1567,7 +2263,7 @@ function extractTranslationInfo(root, excludeScope) {
     if (!t || t.length > 100) continue;
 
     if (
-      /\b(Show original|Translated by|Auto-translated|Tampilkan yang asli|Diterjemahkan oleh|原文を表示|により翻訳)\b/i.test(
+      /\b(?:Show original|Translated by|Auto-translated|Tampilkan yang asli|Diterjemahkan oleh)\b|原文を表示|に(?:より|よる)翻訳|からの?翻訳|显示原文|顯示原文|由\s*[^\s，。]{1,24}\s*(?:翻译|翻譯)|(?:翻译自|翻譯自)|원문 보기|에서\s*번역함|번역됨/i.test(
         t
       )
     ) {
@@ -1575,19 +2271,61 @@ function extractTranslationInfo(root, excludeScope) {
     }
 
     const m =
-      t.match(/\bTranslated from\s+([A-Za-z\s()-]+?)(?:\s+by\b|$)/i) ||
-      t.match(/\bDiterjemahkan dari(?:\s+bahasa)?\s+([A-Za-z\s()-]+?)(?:\s+oleh\b|$)/i) ||
-      t.match(/([^\s]+?)から翻訳/);
+      t.match(/\bTranslated from\s+([\p{L}\s(),.-]+?)(?:\s+by\b|\s*[·•]|$)/iu) ||
+      t.match(/\bDiterjemahkan dari(?:\s+bahasa)?\s+([\p{L}\s(),.-]+?)(?:\s+oleh\b|\s*[·•]|$)/iu) ||
+      t.match(/(?:に(?:よる|より)\s*)?([\u4e00-\u9fa5\u3041-\u3093\u30a1-\u30f6\u30fc]+(?:\s*[（(][^）)]+[）)])?)\s*からの?翻訳/) ||
+      t.match(/([\uac00-\ud7af]+(?:\s*[（(][^）)]+[）)])?)\s*에서\s*(?:[^\s]{1,24}(?:\s+[^\s]{1,12}){0,2}\s*)?번역/) ||
+      t.match(/(?:翻译自|翻譯自)\s*([\u4e00-\u9fff]+(?:\s*[（(][^）)]+[）)])?)/);
     if (m && m[1]) {
       result.isAutoTranslated = true;
-      const key = m[1].replace(/[()]/g, "").trim().toLowerCase();
+      const strippedPrefix = m[1].replace(/^.*に(?:よる|より)\s*/, "");
+      const key = strippedPrefix.replace(/[()（），,、]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+      const compactKey = key.replace(/\s+/g, "");
+      // Check Traditional Chinese qualifiers (Tradisional / Traditional / 繁体 / 繁體 / 台湾 / 台灣 / 香港) BEFORE generic Chinese fallback
+      if (
+        /(?:chinese|cina|tionghoa|mandarin|中国語|중국어|中文)/.test(compactKey) &&
+        /(?:tradisional|traditional|hant|繁体|繁體|台湾|台灣|taiwan|香港|hongkong|번체)/.test(compactKey)
+      ) {
+        result.translatedFromLang = "zh-tw";
+        return result;
+      }
       if (TRANSLATED_LANG_NAME_MAP[key]) {
         result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[key];
         return result;
       }
-      const firstWord = key.split(/\s+/)[0];
-      if (TRANSLATED_LANG_NAME_MAP[firstWord]) {
+      if (compactKey !== key && TRANSLATED_LANG_NAME_MAP[compactKey]) {
+        result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[compactKey];
+        return result;
+      }
+      // Strip parenthetical region/dialect qualifiers ("日本語（日本）", "英語（アメリカ）") when full key had no direct entry
+      const baseNoParen = strippedPrefix.replace(/\s*[（(][^）)]+[）)]\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
+      const compactNoParen = baseNoParen.replace(/\s+/g, "");
+      if (baseNoParen && TRANSLATED_LANG_NAME_MAP[baseNoParen]) {
+        result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[baseNoParen];
+        return result;
+      }
+      if (compactNoParen && compactNoParen !== baseNoParen && TRANSLATED_LANG_NAME_MAP[compactNoParen]) {
+        result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[compactNoParen];
+        return result;
+      }
+      // Handle Japanese/Korean/Chinese prefix strings without spaces using longest-first suffix match
+      for (const [langKey, langCode] of SORTED_NON_ASCII_TRANSLATED_LANG_ENTRIES) {
+        if (compactKey.endsWith(langKey) || (compactNoParen && compactNoParen.endsWith(langKey))) {
+          result.translatedFromLang = langCode;
+          return result;
+        }
+      }
+      const wordSource = baseNoParen || key;
+      const words = wordSource.split(/\s+/).filter(Boolean);
+      const firstWord = words[0] || "";
+      const lastWord = words[words.length - 1] || "";
+      if (firstWord && TRANSLATED_LANG_NAME_MAP[firstWord]) {
         result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[firstWord];
+        return result;
+      }
+      // Support adjective-first variants with or without parenthetical region ("Brazilian Portuguese (Brazil)", "Latin American Spanish (Mexico)")
+      if (lastWord && lastWord !== firstWord && TRANSLATED_LANG_NAME_MAP[lastWord]) {
+        result.translatedFromLang = TRANSLATED_LANG_NAME_MAP[lastWord];
         return result;
       }
     }
@@ -1598,17 +2336,28 @@ function extractTranslationInfo(root, excludeScope) {
 const NON_LATIN_SCRIPT_RE =
   /[\u3040-\u30ff\uff66-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff\u3400-\u4dbf\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]/;
 
-function pickPrimaryTweetTextNode(candidates) {
+function pickPrimaryTweetTextNode(candidates, translatedFromLang = "") {
   if (!Array.isArray(candidates) || candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0];
-  // If X renders both original text and an inline translation block, prefer the original (non-Latin or explicit non-en lang)
-  const withNonLatin = candidates.find((n) => NON_LATIN_SCRIPT_RE.test(extractNodeTextWithEmojis(n)));
-  if (withNonLatin) return withNonLatin;
-  const withForeignLang = candidates.find((n) => {
-    const l = String(n.getAttribute?.("lang") || "").trim().toLowerCase();
-    return l && l !== "en" && !/^(und|zxx|qme|qht|qct|qam|art)$/.test(l);
-  });
-  return withForeignLang || candidates[0];
+  const nonEmpty = candidates.filter((n) => Boolean(extractNodeTextWithEmojis(n)));
+  const pool = nonEmpty.length > 0 ? nonEmpty : candidates;
+  if (pool.length === 1) return pool[0];
+
+  // If X explicitly reported the original language ("Translated from X"), prefer the node whose lang matches it (normalizing legacy "in" -> "id")
+  const normBase = (v) => {
+    const b = String(v || "").trim().toLowerCase().split(/[-_]/)[0];
+    return b === "in" ? "id" : b;
+  };
+  const targetBase = normBase(translatedFromLang);
+  if (targetBase) {
+    const exactOriginal = pool.find((n) => {
+      const l = normBase(n.getAttribute?.("lang"));
+      return l && l === targetBase;
+    });
+    if (exactOriginal) return exactOriginal;
+  }
+
+  // X's DOM always renders the original tweet text FIRST and any inline translation block AFTER the divider
+  return pool[0];
 }
 
 function extractPostTimestamp(root, excludeScope) {
@@ -1622,6 +2371,36 @@ function extractPostTimestamp(root, excludeScope) {
   return "";
 }
 
+// Canonical ISO datetime of the post — display text differs per surface ("5:43 PM · Nov 27" vs "2h") and ticks ("58s"→"1m")
+function extractPostTimestampIso(root, excludeScope) {
+  if (!root || typeof root.querySelectorAll !== "function") return "";
+  const times = root.querySelectorAll("time");
+  for (const t of times) {
+    if (matchesExclude(t, excludeScope)) continue;
+    const iso = String(t.getAttribute("datetime") || "").trim();
+    if (iso) return iso.slice(0, 40);
+    if (cleanText(t.textContent || "")) return "";
+  }
+  return "";
+}
+
+// Hard timestamp conflict ONLY when both sides expose canonical ISO datetimes that differ
+function postTimestampsConflict(a, b) {
+  const ai = String(a?.timestampIso || "").trim();
+  const bi = String(b?.timestampIso || "").trim();
+  return Boolean(ai && bi && ai !== bi);
+}
+
+// Positive timestamp evidence: equal ISO datetimes, or (when ISO unavailable) identical display text
+function postTimestampsMatch(a, b) {
+  const ai = String(a?.timestampIso || "").trim();
+  const bi = String(b?.timestampIso || "").trim();
+  if (ai && bi) return ai === bi;
+  const at = String(a?.timestamp || "").trim();
+  const bt = String(b?.timestamp || "").trim();
+  return Boolean(at && bt && at === bt);
+}
+
 function extractDataFromArticle(article, extraExcludeScope = null) {
   if (!article) return null;
 
@@ -1631,10 +2410,11 @@ function extractDataFromArticle(article, extraExcludeScope = null) {
     : quoteRoot;
 
   const { name, handle } = parseUserBlock(article, excludeMain);
+  const { translatedFromLang, isAutoTranslated } = extractTranslationInfo(article, excludeMain);
   const textNodes = [...article.querySelectorAll('[data-testid="tweetText"]')].filter(
     (n) => !isExcludedSubtree(n, excludeMain)
   );
-  const mainTextNode = pickPrimaryTweetTextNode(textNodes);
+  const mainTextNode = pickPrimaryTweetTextNode(textNodes, translatedFromLang);
 
   let tweetText = extractNodeTextWithEmojis(mainTextNode);
   const longform = extractArticleLongform(article, excludeMain);
@@ -1654,8 +2434,6 @@ function extractDataFromArticle(article, extraExcludeScope = null) {
       if (!tweetLang && fallbackBody.lang) tweetLang = fallbackBody.lang;
     }
   }
-
-  const { translatedFromLang, isAutoTranslated } = extractTranslationInfo(article, excludeMain);
   const pollOptions = extractPollOptions(article, excludeMain);
   const cardSummary = extractCardSummary(article, excludeMain);
   const communityNote = extractCommunityNote(article, excludeMain);
@@ -1665,6 +2443,8 @@ function extractDataFromArticle(article, extraExcludeScope = null) {
   const mainImageCount = mainImageUrls.length;
   const mediaType = detectMediaType(article, excludeMain, pollOptions, longform.title);
   const timestamp = extractPostTimestamp(article, excludeMain);
+  const timestampIso = extractPostTimestampIso(article, excludeMain);
+  const statusId = extractPostStatusId(article, excludeMain);
 
   let quotedText = "";
   let quotedLang = "";
@@ -1727,6 +2507,8 @@ function extractDataFromArticle(article, extraExcludeScope = null) {
     isAutoTranslated,
     isTruncated,
     timestamp,
+    timestampIso,
+    statusId,
     articleTitle: longform.title,
     pollOptions,
     quotedText,
@@ -1803,109 +2585,357 @@ function buildTopRepliesSummary(articlesAfterFocal, authorHandle, skipCount = 0)
   return replies.join("\n");
 }
 
-function detectComposerMode(replyBox, dialog, composerReplyTo) {
-  if (!dialog) return "reply";
-  if (composerReplyTo) return "reply";
-  const boxRect = replyBox?.getBoundingClientRect?.();
-  const quoteAttachment =
-    dialog.querySelector('[data-testid="attachments"] [data-testid="tweetText"]') ||
-    dialog.querySelector('[data-testid="quoteTweet"]');
-  if (quoteAttachment && boxRect) {
-    const qRect = quoteAttachment.getBoundingClientRect?.();
-    if (qRect && qRect.top >= boxRect.bottom - 24) {
-      return "quote";
+const MULTILINGUAL_POST_SUBMIT_RE =
+  /^(post|post all|schedule|tweet|posting|posting semua|jadwalkan|ポスト|すべてポスト|予約設定|发帖|全部发布|發佈|發布|全部發佈|게시하기|모두 게시하기|postear|publicar|publicar todo|programar|poster|tout poster|publier|posten|alle posten|postar|postar tudo|pubblica|gönder|hepsini gönder|опубликовать|نشر|โพสต์|đăng)$/i;
+
+const MULTILINGUAL_REPLY_SUBMIT_RE =
+  /^(reply|reply all|balas|balas semua|返信|回复|回覆|답글|responder|répondre|antworten|rispondi|yanıtla|ответить|رد|ตอบกลับ|trả lời)$/i;
+
+function isNodeBelowBox(node, replyBox) {
+  if (!node || !replyBox) return false;
+  const boxRect = replyBox.getBoundingClientRect?.();
+  const nodeRect = node.getBoundingClientRect?.();
+  const hasLiveBox = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+  const hasLiveNode = Boolean(nodeRect && nodeRect.width > 0 && nodeRect.height > 0);
+  if (hasLiveBox && hasLiveNode) {
+    return nodeRect.top >= boxRect.bottom - 24;
+  }
+  if (typeof replyBox.compareDocumentPosition === "function") {
+    return Boolean(replyBox.compareDocumentPosition(node) & 4); // DOCUMENT_POSITION_FOLLOWING
+  }
+  return false;
+}
+
+function isNodeAboveBox(node, replyBox) {
+  if (!node || !replyBox) return false;
+  const boxRect = replyBox.getBoundingClientRect?.();
+  const nodeRect = node.getBoundingClientRect?.();
+  const hasLiveBox = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+  const hasLiveNode = Boolean(nodeRect && nodeRect.width > 0 && nodeRect.height > 0);
+  if (hasLiveBox && hasLiveNode) {
+    return nodeRect.bottom <= boxRect.top + 28;
+  }
+  if (typeof replyBox.compareDocumentPosition === "function") {
+    return Boolean(replyBox.compareDocumentPosition(node) & 2); // DOCUMENT_POSITION_PRECEDING
+  }
+  return false;
+}
+
+function findModalQuoteCardBelowBox(dialog, replyBox) {
+  if (!dialog) return null;
+
+  const explicitQuotes = dialog.querySelectorAll('[data-testid="quoteTweet"]');
+  for (const q of explicitQuotes) {
+    if (!replyBox || isNodeBelowBox(q, replyBox)) {
+      return q;
     }
   }
-  const submitBtn = dialog.querySelector('[data-testid="tweetButton"]');
-  const submitLabel = cleanText(submitBtn?.textContent || submitBtn?.getAttribute?.("aria-label") || "");
-  if (/^(post|posting|ポスト|发帖|게시하기)$/i.test(submitLabel)) {
+
+  const attachmentsList = dialog.querySelectorAll('[data-testid="attachments"]');
+  for (const attach of attachmentsList) {
+    if (isComposerMediaAttachment(attach)) continue;
+    if (replyBox && !isNodeBelowBox(attach, replyBox)) continue;
+    // Never treat identity-less media or plain link-preview cards ([data-testid^="card"]) as a quoted post
+    if (!hasPostIdentityOutsideCard(attach)) continue;
+
+    const explicit = attach.querySelector('[data-testid="quoteTweet"]') || attach.querySelector("article");
+    if (explicit) return explicit;
+
+    const attachHasUser = Boolean(attach.querySelector('[data-testid="User-Name"]'));
+    const roleLink = [...attach.querySelectorAll('div[role="link"]')].find((el) => {
+      // Never lock onto an inner link-card wrapper inside a quoted tweet (which would strip author/text/timestamp)
+      if (el.closest('[data-testid^="card"]')) return false;
+      if (attachHasUser && !el.querySelector('[data-testid="User-Name"]')) return false;
+      return Boolean(
+        el.querySelector(
+          '[data-testid="User-Name"], [data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="cardPoll"], [data-testid^="card"], time, img[src*="pbs.twimg.com/"]'
+        )
+      );
+    });
+    if (roleLink) return roleLink;
+
+    // Media-only attachments count as a quoted post ONLY because they carry a post identity marker (checked above)
+    return attach;
+  }
+
+  // 3. Redesigned Quote Modals that render the quoted post as a bare div[role="link"] / article below replyBox
+  if (replyBox) {
+    const looseCards = dialog.querySelectorAll('div[role="link"], article, div[data-testid="tweet"]');
+    for (const el of looseCards) {
+      if (el.closest?.('[data-testid^="card"]')) continue;
+      if (replyBox.contains?.(el) || el.contains?.(replyBox)) continue;
+      if (!isNodeBelowBox(el, replyBox)) continue;
+      if (isComposerMediaAttachment(el)) continue;
+      if (!el.querySelector('[data-testid="User-Name"]')) continue;
+      if (
+        !el.querySelector(
+          '[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="cardPoll"], [data-testid^="card"], time, img[src*="pbs.twimg.com/"]'
+        )
+      ) {
+        continue;
+      }
+      return el;
+    }
+  }
+
+  return null;
+}
+
+const MODAL_REPLY_TO_EXCLUDED_SEL =
+  `${REPLY_TO_EXCLUDED_SEL}, [data-testid="attachments"], [data-testid="quoteTweet"]`;
+
+function extractClosestReplyToAboveBox(scope, replyBox, extraExclude = null) {
+  if (!scope || typeof scope.querySelectorAll !== "function") return "";
+  const boxRect = replyBox?.getBoundingClientRect?.();
+  const hasLiveBox = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+  const composerWrap = replyBox ? findComposerScope(replyBox, scope) : null;
+
+  const walker = scope.querySelectorAll("span, div, p, button, a");
+  let bestText = "";
+  let bestDist = Infinity;
+
+  for (const el of walker) {
+    if (!el) continue;
+    if (replyBox && (el === replyBox || replyBox.contains(el) || el.contains?.(replyBox))) continue;
+    if (matchesExclude(el, composerWrap) || matchesExclude(el, extraExclude)) continue;
+    if (el.closest?.(MODAL_REPLY_TO_EXCLUDED_SEL) || el.querySelector?.(MODAL_REPLY_TO_EXCLUDED_SEL)) {
+      continue;
+    }
+    if (el.children.length > 24) continue;
+    const t = cleanText(el.innerText || el.textContent || "");
+    if (!REPLYING_TO_RE.test(t) || t.length >= 220 || !/@[A-Za-z0-9_]{1,15}/.test(t)) continue;
+
+    if (replyBox) {
+      const r = el.getBoundingClientRect?.();
+      const hasLiveEl = Boolean(r && r.width > 0 && r.height > 0);
+      if (hasLiveBox && hasLiveEl) {
+        const dist = boxRect.top - r.bottom;
+        if (dist < -28 || dist > 260) continue;
+        // Prefer the banner closest directly above replyBox (never a replied-to tweet's own higher "Replying to" line)
+        if (dist <= bestDist) {
+          bestDist = dist;
+          bestText = t;
+        }
+      } else if (typeof replyBox.compareDocumentPosition === "function") {
+        // In non-layout environments, only accept banners preceding replyBox; later DOM nodes are closer to replyBox
+        if (!(replyBox.compareDocumentPosition(el) & 2)) continue;
+        bestText = t;
+      } else {
+        bestText = t;
+      }
+    } else {
+      return t;
+    }
+  }
+  return bestText;
+}
+
+const MODAL_ABOVE_EXCLUDED_SEL =
+  '[data-testid="attachments"], [data-testid="quoteTweet"], #modal-header, [data-testid="modal-header"], [role="heading"], h1, h2, h3, [data-testid="toolBar"], [data-testid="unsentButton"], [data-testid="scheduleOption"], [data-testid="scheduledTweetBadge"], [data-testid="composerPlaceholder"], [contenteditable="true"], [contenteditable="plaintext-only"], [data-testid^="tweetTextarea"], [data-testid*="tweetTextarea"], .DraftEditor-root, textarea';
+
+const COMPOSE_CHROME_RE =
+  /^(?:will send on\b|scheduled for\b|akan dikirim pada\b|dijadwalkan\b|予約投稿|计划于|排定於|예약됨|se enviará\b|programado para\b|sera envoyé\b|wird gesendet\b|será enviado\b|¿qué está pasando\??|qué está pasando\??|quoi de neuf\s*\??|was gibt.?s neues\??|o que está acontecendo\??|いまどうしてる\??|有什么新鲜事\??|有什麼新鮮事\??|무슨 일이 일어나고 있나요\??|apa yang sedang terjadi\??|crear publicación|créer un post|post erstellen|criar post|สร้างโพสต์|tạo bài đăng|إنشاء منشور)/i;
+
+function buildAboveBoxExcluder(dialog, replyBox, composerWrap) {
+  const quoteBelow = findModalQuoteCardBelowBox(dialog, replyBox);
+  return (el) =>
+    Boolean(
+      !el ||
+        el === replyBox ||
+        replyBox.contains(el) ||
+        el.contains?.(replyBox) ||
+        matchesExclude(el, composerWrap) ||
+        (quoteBelow && quoteBelow.contains(el)) ||
+        el.closest?.(MODAL_ABOVE_EXCLUDED_SEL) ||
+        el.querySelector?.(
+          '[contenteditable="true"], [contenteditable="plaintext-only"], [data-testid^="tweetTextarea"], [data-testid*="tweetTextarea"], .DraftEditor-root, textarea'
+        )
+    );
+}
+
+function hasStructuralPostAboveBox(dialog, replyBox, composerWrap) {
+  if (!dialog || !replyBox) return false;
+  const excludeNode = buildAboveBoxExcluder(dialog, replyBox, composerWrap);
+  const structuralNodes = dialog.querySelectorAll(
+    'article, div[data-testid="tweet"], [data-testid="User-Name"], [data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="cardPoll"], [data-testid^="card"]'
+  );
+  for (const el of structuralNodes) {
+    if (excludeNode(el)) continue;
+    if (isNodeAboveBox(el, replyBox)) return true;
+  }
+  return false;
+}
+
+function hasPlainTextPostAboveBox(dialog, replyBox, composerWrap) {
+  if (!dialog || !replyBox) return false;
+  const excludeNode = buildAboveBoxExcluder(dialog, replyBox, composerWrap);
+  // Redesigned Instant Reply Modals without testids (plain text post above replyBox)
+  const textCandidates = dialog.querySelectorAll('div[dir="auto"], span[dir="auto"], p');
+  for (const el of textCandidates) {
+    if (excludeNode(el)) continue;
+    if (el.closest?.('button, [role="button"], nav, [role="tablist"], [role="menu"]')) continue;
+    if (!isNodeAboveBox(el, replyBox)) continue;
+    const t = cleanText(el.textContent || "");
+    if (t && !COMPOSE_CHROME_RE.test(t) && !isNonBodyUiLine(t, "", "") && looksLikePostBody(t)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectComposerMode(replyBox, dialog, composerReplyTo) {
+  if (!dialog) return "reply";
+
+  // 1. Structural Quote Tweet detection FIRST (works across all X UI locales, media/poll/card-only quotes,
+  //    and quoted tweets that are themselves replies containing a "Replying to @...") — BUT a structural replied-to
+  //    post ABOVE replyBox always means Reply (a Quote Modal never renders a post above the composer)
+  const composerWrap = findComposerScope(replyBox, dialog);
+  if (findModalQuoteCardBelowBox(dialog, replyBox)) {
+    if (composerReplyTo || hasStructuralPostAboveBox(dialog, replyBox, composerWrap)) return "reply";
     return "quote";
   }
-  return "reply";
+
+  // 2. Explicit reply banner or structural replied-to post strictly above replyBox
+  if (composerReplyTo) return "reply";
+  if (hasStructuralPostAboveBox(dialog, replyBox, composerWrap)) {
+    return "reply";
+  }
+
+  // 3. Submit button label check (supports tweetButton, tweetButtonInline, or non-testid Reply/Post button)
+  //    Checked BEFORE loose plain-text scan so "Post all" / "Schedule" / non-EN blank compose modals return "post"
+  const submitBtn =
+    dialog.querySelector(
+      '[data-testid="tweetButton"], [data-testid="tweetButtonInline"], [data-testid^="tweetButton"]'
+    ) ||
+    (typeof findReplyActionButtons === "function" ? findReplyActionButtons(dialog)[0] : null);
+  const submitLabel = cleanText(submitBtn?.textContent || submitBtn?.getAttribute?.("aria-label") || "");
+  if (MULTILINGUAL_REPLY_SUBMIT_RE.test(submitLabel)) {
+    return "reply";
+  }
+  if (MULTILINGUAL_POST_SUBMIT_RE.test(submitLabel)) {
+    return "post";
+  }
+
+  // 4. Fallback plain-text check for redesigned Instant Reply Modals with unrecognized submit labels
+  if (hasPlainTextPostAboveBox(dialog, replyBox, composerWrap)) {
+    return "reply";
+  }
+
+  // 5. Structurally blank compose dialog (no quote card below, no reply banner, no post above)
+  return "post";
 }
 
 function extractComposerReplyTo(replyBox) {
+  if (!replyBox) return "";
   const directScope =
-    replyBox.closest('[role="dialog"], dialog[open]') ||
+    replyBox.closest('[role="dialog"], dialog[open], [aria-modal="true"]') ||
     replyBox.closest('[data-testid="cellInnerDiv"]');
   if (directScope) {
-    const found = extractReplyTo(directScope);
-    if (found) return found;
+    // Stay strictly inside dialog / cellInnerDiv — never climb out into surrounding timeline
+    return extractClosestReplyToAboveBox(directScope, replyBox);
   }
   let node = replyBox.parentElement;
   for (let depth = 0; node && depth < 7; depth += 1, node = node.parentElement) {
     if (
       node.tagName === "MAIN" ||
       node.tagName === "BODY" ||
-      node.getAttribute?.("data-testid") === "primaryColumn"
+      node.tagName === "HTML" ||
+      node.tagName === "SECTION" ||
+      node.tagName === "DIALOG" ||
+      node.getAttribute?.("role") === "region" ||
+      node.getAttribute?.("role") === "dialog" ||
+      node.getAttribute?.("data-testid") === "primaryColumn" ||
+      node.getAttribute?.("data-testid") === "cellInnerDiv"
     ) {
       break;
     }
-    const found = extractReplyTo(node);
+    const found = extractClosestReplyToAboveBox(node, replyBox);
     if (found) return found;
   }
   return "";
 }
 
-function extractContextFromDialogNonArticle(dialog, replyBox) {
+function extractContextFromDialogNonArticle(dialog, replyBox, composerReplyToHint = "") {
   const composerWrap = findComposerScope(replyBox, dialog);
+  const prelimReplyTo = composerReplyToHint || extractClosestReplyToAboveBox(dialog, replyBox, composerWrap);
+  const mode = detectComposerMode(replyBox, dialog, prelimReplyTo);
+  if (mode === "post") return null;
 
-  const quoteRoot = findQuoteContainer(dialog, composerWrap);
-  const excludeForMain = (el) =>
-    Boolean(matchesExclude(el, composerWrap) || (quoteRoot && quoteRoot.contains(el)));
+  const modalExclude = buildModalComposerExcluder(replyBox, composerWrap, mode);
+  const quoteCardBelow = mode === "quote" ? findModalQuoteCardBelowBox(dialog, replyBox) : null;
+  const detectedQuoteRoot = quoteCardBelow || findQuoteContainer(dialog, modalExclude);
 
-  const { name, handle } = parseUserBlock(dialog, excludeForMain);
-  const mainCandidates = [...dialog.querySelectorAll('[data-testid="tweetText"]')].filter(
-    (el) => !excludeForMain(el)
-  );
-  const targetTextEl = pickPrimaryTweetTextNode(mainCandidates);
-
-  // Only fall back to quote/attachment scope if no primary tweetText exists in the dialog
-  const fallbackScope =
-    dialog.querySelector('[data-testid="attachments"]') || quoteRoot || dialog;
-  const effectiveTextEl =
-    targetTextEl ||
-    pickPrimaryTweetTextNode(
-      [...fallbackScope.querySelectorAll('[data-testid="tweetText"]')].filter(
-        (el) => !matchesExclude(el, composerWrap)
-      )
+  // Check whether there is a distinct primary post outside detectedQuoteRoot (normal Reply Mode quoting a tweet)
+  // vs Quote Tweet Modal where the quoted card itself IS the primary target post.
+  const hasPrimaryPostOutsideQuote =
+    mode !== "quote" &&
+    Boolean(
+      detectedQuoteRoot &&
+        [
+          ...dialog.querySelectorAll(
+            '[data-testid="tweetText"], [data-testid="User-Name"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="cardPoll"], [data-testid^="card"]'
+          ),
+        ].some((el) => !modalExclude(el) && !detectedQuoteRoot.contains(el))
     );
 
+  const isQuoteTarget = Boolean(
+    mode === "quote" || (detectedQuoteRoot && !hasPrimaryPostOutsideQuote)
+  );
+  const primaryRoot = isQuoteTarget && detectedQuoteRoot ? detectedQuoteRoot : dialog;
+  const nestedQuoteRoot = isQuoteTarget ? null : detectedQuoteRoot;
+  const excludeForMain = (el) =>
+    Boolean(modalExclude(el) || (nestedQuoteRoot && nestedQuoteRoot.contains(el)));
+
+  const { name, handle } = parseUserBlock(primaryRoot, excludeForMain);
+  const { translatedFromLang, isAutoTranslated } = extractTranslationInfo(primaryRoot, excludeForMain);
+  const mainCandidates = [...primaryRoot.querySelectorAll('[data-testid="tweetText"]')].filter(
+    (el) => !excludeForMain(el)
+  );
+  const effectiveTextEl = pickPrimaryTweetTextNode(mainCandidates, translatedFromLang);
+
   let tweetText = extractNodeTextWithEmojis(effectiveTextEl);
-  let tweetLang = extractDomLang(effectiveTextEl, dialog, excludeForMain);
+  let tweetLang = extractDomLang(effectiveTextEl, primaryRoot, excludeForMain);
 
   if (!tweetText) {
-    const fb = extractFallbackBodyText(dialog, excludeForMain, { name, handle });
+    const fb = extractFallbackBodyText(primaryRoot, excludeForMain, { name, handle });
     if (fb.text) {
       tweetText = fb.text;
       if (!tweetLang && fb.lang) tweetLang = fb.lang;
     }
   }
-
-  const { translatedFromLang, isAutoTranslated } = extractTranslationInfo(dialog, excludeForMain);
-  const pollOptions = extractPollOptions(dialog, excludeForMain);
-  const cardSummary = extractCardSummary(dialog, excludeForMain);
-  const communityNote = extractCommunityNote(dialog, excludeForMain);
-  const imageAlt = extractImageAlt(dialog, excludeForMain);
-  const mainImageUrls = extractImageUrls(dialog, excludeForMain, 4);
+  const pollOptions = extractPollOptions(primaryRoot, excludeForMain);
+  const cardSummary = extractCardSummary(primaryRoot, excludeForMain);
+  const communityNote = extractCommunityNote(primaryRoot, excludeForMain);
+  const imageAlt = extractImageAlt(primaryRoot, excludeForMain);
+  const mainImageUrls = extractImageUrls(primaryRoot, excludeForMain, 4);
   const imageUrls = [...mainImageUrls];
   const mainImageCount = mainImageUrls.length;
-  const timestamp = extractPostTimestamp(dialog, excludeForMain);
-  const showMoreLink = [...dialog.querySelectorAll('[data-testid="tweet-text-show-more-link"]')].find(
+  const timestamp = extractPostTimestamp(primaryRoot, excludeForMain);
+  const timestampIso = extractPostTimestampIso(primaryRoot, excludeForMain);
+  const statusId = extractPostStatusId(primaryRoot, excludeForMain);
+  const showMoreLink = [...primaryRoot.querySelectorAll('[data-testid="tweet-text-show-more-link"]')].find(
     (el) => !excludeForMain(el)
   );
 
   let quotedText = "";
   let quotedLang = "";
-  if (quoteRoot && effectiveTextEl && !quoteRoot.contains(effectiveTextEl)) {
-    const qTextNode = quoteRoot.querySelector('[data-testid="tweetText"]');
-    quotedLang = extractDomLang(qTextNode, quoteRoot, composerWrap);
-    const qBody =
-      extractNodeTextWithEmojis(qTextNode) ||
-      extractCardSummary(quoteRoot, composerWrap) ||
-      extractImageAlt(quoteRoot, composerWrap);
+  if (nestedQuoteRoot && (!effectiveTextEl || !nestedQuoteRoot.contains(effectiveTextEl))) {
+    const qTextNode = nestedQuoteRoot.querySelector('[data-testid="tweetText"]');
+    quotedLang = extractDomLang(qTextNode, nestedQuoteRoot, composerWrap);
+    let qBody = extractNodeTextWithEmojis(qTextNode);
+    if (!qBody) {
+      const qUser = parseUserBlock(nestedQuoteRoot, composerWrap);
+      const qFallback = extractFallbackBodyText(nestedQuoteRoot, composerWrap, qUser);
+      qBody = qFallback.text;
+      if (!quotedLang && qFallback.lang) quotedLang = qFallback.lang;
+    }
+    qBody =
+      qBody ||
+      extractPollOptions(nestedQuoteRoot, composerWrap) ||
+      extractCardSummary(nestedQuoteRoot, composerWrap) ||
+      extractImageAlt(nestedQuoteRoot, composerWrap);
     if (qBody && qBody !== tweetText && qBody.length > 1) {
-      const qUser = parseUserBlock(quoteRoot, composerWrap);
+      const qUser = parseUserBlock(nestedQuoteRoot, composerWrap);
       const qPrefix =
         qUser.name || qUser.handle
           ? `${[qUser.name, qUser.handle ? `(${qUser.handle})` : ""].filter(Boolean).join(" ")}: `
@@ -1913,7 +2943,7 @@ function extractContextFromDialogNonArticle(dialog, replyBox) {
       quotedText = truncateAtWord(qPrefix + qBody, 520);
     }
     if (imageUrls.length < 4) {
-      const quoteImgs = extractImageUrls(quoteRoot, composerWrap, 4 - imageUrls.length);
+      const quoteImgs = extractImageUrls(nestedQuoteRoot, composerWrap, 4 - imageUrls.length);
       for (const u of quoteImgs) {
         if (!imageUrls.includes(u) && imageUrls.length < 4) {
           imageUrls.push(u);
@@ -1932,6 +2962,8 @@ function extractContextFromDialogNonArticle(dialog, replyBox) {
   ) {
     return null;
   }
+
+  const finalReplyTo = mode === "quote" ? "" : prelimReplyTo;
   return {
     name,
     handle,
@@ -1941,6 +2973,8 @@ function extractContextFromDialogNonArticle(dialog, replyBox) {
     isAutoTranslated,
     isTruncated: Boolean(showMoreLink),
     timestamp,
+    timestampIso,
+    statusId,
     articleTitle: "",
     pollOptions,
     quotedText,
@@ -1950,9 +2984,9 @@ function extractContextFromDialogNonArticle(dialog, replyBox) {
     imageAlt,
     imageUrls,
     mainImageCount,
-    mediaType: detectMediaType(dialog, excludeForMain, pollOptions, ""),
-    replyTo: extractReplyTo(dialog, excludeForMain),
-    composerMode: detectComposerMode(replyBox, dialog, extractReplyTo(dialog, excludeForMain)),
+    mediaType: detectMediaType(primaryRoot, excludeForMain, pollOptions, ""),
+    replyTo: finalReplyTo,
+    composerMode: mode,
     parentContext: "",
     selfThreadContinuation: "",
     topReplies: "",
@@ -1964,7 +2998,7 @@ function looksLikePostBody(text) {
   const minLen = NON_LATIN_SCRIPT_RE.test(value) ? 2 : 8;
   if (value.length < minLen || value.length > 1200) return false;
   if (
-    /^(replying to|membalas|post your reply|what.?s happening|reply|post|quote|drafts|everyone can reply|who can reply\??)$/i.test(
+    /^(replying to|membalas|post your reply|what.?s happening|create post|buat postingan|compose post|new post|add another post|add a comment|tambahkan komentar|reply|post|quote|drafts|everyone can reply|who can reply\??)$/i.test(
       value
     )
   ) {
@@ -1985,9 +3019,9 @@ function isInsideReplyingToBanner(el) {
   let node = el;
   for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
     if (node.tagName === "ARTICLE" || node.tagName === "MAIN" || node.tagName === "BODY") break;
-    if (node.children && node.children.length > 8) break;
+    if (node.children && node.children.length > 24) break;
     const t = cleanText(node.textContent || "");
-    if (t.length > 0 && t.length < 180 && REPLYING_TO_RE.test(t)) {
+    if (t.length > 0 && t.length < 220 && REPLYING_TO_RE.test(t)) {
       return true;
     }
   }
@@ -1995,15 +3029,15 @@ function isInsideReplyingToBanner(el) {
 }
 
 function findPostContainerByReplyHandle(replyBox, composerReplyTo, scope) {
-  const handleMatch = String(composerReplyTo || "").match(/@([A-Za-z0-9_]{1,15})/);
-  if (!handleMatch) return null;
-  const targetHandle = `@${handleMatch[1].toLowerCase()}`;
+  const targetHandles = extractReplyHandles(composerReplyTo);
+  if (targetHandles.size === 0) return null;
   const anchorRect = replyBox.getBoundingClientRect();
   const root = scope || document.querySelector('[data-testid="primaryColumn"], main') || document;
   const composerWrap = findComposerScope(replyBox, root);
 
   const candidates = root.querySelectorAll('a[href^="/"], span');
   let bestHandleNode = null;
+  let bestHandleText = "";
   let bestScore = Infinity;
 
   for (const el of candidates) {
@@ -2016,7 +3050,7 @@ function findPostContainerByReplyHandle(replyBox, composerReplyTo, scope) {
     }
     if (replyBox.contains(el) || matchesExclude(el, composerWrap)) continue;
     const t = cleanText(el.textContent || "").toLowerCase();
-    if (t !== targetHandle) continue;
+    if (!targetHandles.has(t)) continue;
     // Never lock onto the "Replying to @author" label sitting directly above the composer
     if (isInsideReplyingToBanner(el)) continue;
     const rect = el.getBoundingClientRect();
@@ -2029,6 +3063,7 @@ function findPostContainerByReplyHandle(replyBox, composerReplyTo, scope) {
     if (score < bestScore) {
       bestScore = score;
       bestHandleNode = el;
+      bestHandleText = t;
     }
   }
 
@@ -2055,7 +3090,7 @@ function findPostContainerByReplyHandle(replyBox, composerReplyTo, scope) {
       break;
     }
     const textLen = cleanText(container.textContent || "").length;
-    if (textLen > targetHandle.length + 12) {
+    if (textLen > bestHandleText.length + 12) {
       bestContainer = container;
     }
     if (
@@ -2068,7 +3103,7 @@ function findPostContainerByReplyHandle(replyBox, composerReplyTo, scope) {
   }
 
   if (bestContainer) {
-    const checkBody = extractFallbackBodyText(bestContainer, composerWrap, { handle: targetHandle });
+    const checkBody = extractFallbackBodyText(bestContainer, composerWrap, { handle: bestHandleText });
     const checkImgs = extractImageUrls(bestContainer, composerWrap, 1);
     if (checkBody.text || checkImgs.length > 0) {
       return { node: bestContainer, excludeFn: null };
@@ -2093,13 +3128,8 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
   const anchor = replyBox?.__xAiAnchor && replyBox.__xAiAnchor.isConnected ? replyBox.__xAiAnchor : replyBox;
   if (!anchor) return null;
   const anchorRect = anchor.getBoundingClientRect();
-  const panel =
-    anchor.closest('[role="dialog"], dialog[open]') ||
-    [...document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]')].find((dialog) => {
-      const rect = dialog.getBoundingClientRect();
-      return rect.left <= anchorRect.right && rect.right >= anchorRect.left && rect.top <= anchorRect.bottom && rect.bottom >= anchorRect.top - 40;
-    }) ||
-    null;
+  // Use findActiveModalForBox so #layers > div modals are never missed and never leak into primaryColumn behind them
+  const panel = findActiveModalForBox(replyBox) || findActiveModalForBox(anchor);
   const primaryCol = !panel ? document.querySelector('[data-testid="primaryColumn"], main') : null;
   const scope = panel || primaryCol || document;
   const composerWrap = findComposerScope(replyBox, scope);
@@ -2115,6 +3145,9 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
         (fromHandle.tweetText ||
           fromHandle.quotedText ||
           fromHandle.articleTitle ||
+          fromHandle.pollOptions ||
+          fromHandle.cardSummary ||
+          fromHandle.imageAlt ||
           (fromHandle.imageUrls && fromHandle.imageUrls.length > 0))
       ) {
         if (!fromHandle.replyTo) fromHandle.replyTo = replyToStr;
@@ -2123,31 +3156,44 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
     }
   }
 
-  // Strategy 2: Collect ALL valid paragraph blocks above the composer (no children.length <= 8 cap!)
+  const initialMode = panel ? detectComposerMode(replyBox, panel, replyToStr) : "reply";
+  // Structurally blank New Post modal has no target post — never turn composer chrome below the box into a Quote context
+  if (panel && initialMode === "post") {
+    return null;
+  }
+  const modalQuoteCardBelow =
+    panel && initialMode === "quote" ? findModalQuoteCardBelowBox(panel, replyBox) : null;
+  const prelimModalExcl = panel ? buildModalComposerExcluder(replyBox, composerWrap, initialMode) : null;
+
+  // Strategy 2: Collect ALL valid paragraph blocks above the composer (or inside the quote card below for Quote Modals)
   const blocks = queryDeep(
     scope,
     "[data-testid='tweetText'], div[dir='auto'], p[dir='auto'], div[lang], p"
   );
   const validBlocks = [];
   let replyTo = replyToStr;
+  let bestReplyToDist = Infinity;
   let name = "";
   let handle = "";
 
   for (const el of blocks) {
     if (!el || el.tagName === "HTML" || el.tagName === "BODY") continue;
     if (isExcludedSubtree(el, composerWrap)) continue;
+    if (prelimModalExcl && prelimModalExcl(el)) continue;
     if (el.contains(replyBox)) continue;
     if (panel && !panel.contains(el)) continue;
+    if (modalQuoteCardBelow && !modalQuoteCardBelow.contains(el)) continue;
 
     const text = extractNodeTextWithEmojis(el);
     if (!text) continue;
+    if (COMPOSE_CHROME_RE.test(text)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 24 || rect.height < 8) continue;
 
     const distAbove = anchorRect.top - rect.bottom;
     const distBelow = rect.top - anchorRect.bottom;
     let dist;
-    if (panel) {
+    if (panel && initialMode === "quote") {
       if (distAbove >= -30 && distAbove <= 1400) dist = distAbove;
       else if (distBelow >= -30 && distBelow <= 700) dist = distBelow + 80;
       else continue;
@@ -2157,13 +3203,28 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
       dist = distAbove;
     }
 
-    if (REPLYING_TO_RE.test(text) && text.length < 160) {
-      replyTo = replyTo || text;
-      handle = (text.match(/@[\w_]+/) || [handle])[0] || handle;
+    if (REPLYING_TO_RE.test(text) && text.length < 220) {
+      // Only accept "Replying to" banners strictly ABOVE replyBox and outside quoted cards; pick the closest one above replyBox
+      // Always prefer a banner with an @handle over a handle-less "Replying to" fragment regardless of DOM order
+      const candidateHasHandle = /@[A-Za-z0-9_]{1,15}/.test(text);
+      const existingHasHandle = /@[A-Za-z0-9_]{1,15}/.test(replyTo);
+      const beatsExisting =
+        (candidateHasHandle && !existingHasHandle) ||
+        (distAbove <= bestReplyToDist && (candidateHasHandle || !existingHasHandle));
+      if (
+        !replyToStr &&
+        rect.bottom <= anchorRect.top + 30 &&
+        !el.closest?.('[data-testid="quoteTweet"], [data-testid="attachments"]') &&
+        beatsExisting
+      ) {
+        bestReplyToDist = distAbove;
+        replyTo = text;
+        handle = (text.match(/@[A-Za-z0-9_]{1,15}/) || [handle])[0] || handle;
+      }
       continue;
     }
     if (isNonBodyUiLine(text, name, handle) || !looksLikePostBody(text)) continue;
-    validBlocks.push({ el, text, dist, top: rect.top });
+    validBlocks.push({ el, text, dist, top: rect.top, bottom: rect.bottom, isAbove: rect.bottom <= anchorRect.top + 30 });
   }
 
   // Keep leaf blocks only so a wrapper div doesn't duplicate its child paragraphs
@@ -2171,36 +3232,70 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
     (item) => !validBlocks.some((other) => other.el !== item.el && item.el.contains(other.el))
   );
 
-  // Sort top-to-bottom in reading order, and keep paragraphs belonging to the same post cluster
-  leafValid.sort((a, b) => a.top - b.top);
-  let chosenBlocks = leafValid;
-  if (leafValid.length > 1) {
-    // Take the bottom-most post cluster closest to the composer (split on large vertical gaps > 360px unless inside same article)
-    const cluster = [leafValid[leafValid.length - 1]];
-    for (let i = leafValid.length - 2; i >= 0; i--) {
-      const curr = leafValid[i];
-      const next = cluster[0];
-      const sameArticle =
-        curr.el.closest("article") && curr.el.closest("article") === next.el.closest("article");
-      if (sameArticle || next.top - curr.top <= 360) {
-        cluster.unshift(curr);
-      } else {
-        break;
+  // Separate blocks strictly above replyBox vs below (Quote modal) so a lower block never drops the post above composer
+  const aboveBlocks = leafValid.filter((b) => b.isAbove);
+  const directionalBlocks = aboveBlocks.length > 0 ? aboveBlocks : leafValid;
+
+  // Sort top-to-bottom in reading order, and isolate ONLY the single tweet cluster closest to the composer
+  directionalBlocks.sort((a, b) => a.top - b.top);
+  const tweetContainerOf = (el) =>
+    el?.closest?.('article, div[data-testid="tweet"], [data-testid="cellInnerDiv"]') || null;
+  let chosenBlocks = directionalBlocks;
+  if (directionalBlocks.length > 1) {
+    if (aboveBlocks.length > 0) {
+      // Anchor at the bottom-most block directly above replyBox and walk upward, breaking across distinct tweet containers
+      const cluster = [directionalBlocks[directionalBlocks.length - 1]];
+      for (let i = directionalBlocks.length - 2; i >= 0; i--) {
+        const curr = directionalBlocks[i];
+        const next = cluster[0];
+        const currC = tweetContainerOf(curr.el);
+        const nextC = tweetContainerOf(next.el);
+        if (currC && nextC && currC !== nextC) break;
+        const sameContainer = Boolean(currC && currC === nextC);
+        const gap = next.top - curr.bottom;
+        if (sameContainer || gap <= 120) {
+          cluster.unshift(curr);
+        } else {
+          break;
+        }
       }
+      chosenBlocks = cluster;
+    } else {
+      // Quote modal below composer: anchor at the top-most block closest to replyBox and walk downward
+      const cluster = [directionalBlocks[0]];
+      for (let i = 1; i < directionalBlocks.length; i++) {
+        const prev = cluster[cluster.length - 1];
+        const curr = directionalBlocks[i];
+        const prevC = tweetContainerOf(prev.el);
+        const currC = tweetContainerOf(curr.el);
+        if (prevC && currC && prevC !== currC) break;
+        const sameContainer = Boolean(prevC && prevC === currC);
+        const gap = curr.top - prev.bottom;
+        if (sameContainer || gap <= 120) {
+          cluster.push(curr);
+        } else {
+          break;
+        }
+      }
+      chosenBlocks = cluster;
     }
-    chosenBlocks = cluster;
   }
 
   const combinedText = dedupeParagraphLines(chosenBlocks.map((b) => b.text)).join("\n");
   const primaryEl = chosenBlocks[0]?.el || null;
+  const modalMode = panel ? initialMode : "reply";
   // Never scan the entire primaryColumn for images — stay tightly scoped to the target post or modal
-  const postContainerScope =
-    panel ||
-    primaryEl?.closest?.('article, div[data-testid="tweet"], [data-testid="cellInnerDiv"]') ||
-    primaryEl?.parentElement ||
-    null;
+  const postContainerScope = panel
+    ? modalMode === "quote"
+      ? findModalQuoteCardBelowBox(panel, replyBox) || panel
+      : resolveClosestModalPostScope(panel, composerWrap, replyBox)
+    : primaryEl?.closest?.('article, div[data-testid="tweet"], [data-testid="cellInnerDiv"]') ||
+      primaryEl?.parentElement ||
+      null;
+  const modalExcl = panel ? buildModalComposerExcluder(replyBox, composerWrap, modalMode) : null;
   const excludeBelowComposer = (el) => {
     if (matchesExclude(el, composerWrap)) return true;
+    if (modalExcl && modalExcl(el)) return true;
     if (!panel && el.getBoundingClientRect) {
       const r = el.getBoundingClientRect();
       if (r.top >= anchorRect.top + 20) return true;
@@ -2216,25 +3311,29 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
   // Never hallucinate from a bare "Replying to @user" string with no actual post text or media
   if (!combinedText && !imageAlt && imageUrls.length === 0) return null;
 
-  // Never inherit <html lang="en"> or <body lang="en"> (browser/X UI language) as the post language!
-  const rawLangNode = primaryEl?.closest?.("[lang]") || primaryEl?.querySelector?.("[lang]");
-  const validLangNode =
-    rawLangNode && rawLangNode.tagName !== "HTML" && rawLangNode.tagName !== "BODY"
-      ? rawLangNode
-      : null;
+  // Use extractDomLang so <html lang="en">, lang="und", and child [lang] nodes are all resolved properly
+  const resolvedTweetLang = extractDomLang(primaryEl, transScope, excludeBelowComposer);
   const { translatedFromLang, isAutoTranslated } = transScope
     ? extractTranslationInfo(transScope, excludeBelowComposer)
     : { translatedFromLang: "", isAutoTranslated: false };
 
+  const scopeUser = transScope
+    ? parseUserBlock(transScope, excludeBelowComposer)
+    : { name: "", handle: "" };
+  const resolvedName = scopeUser.name || name;
+  const resolvedHandle = scopeUser.handle || handle || (replyTo.match(/@([A-Za-z0-9_]{1,15})/) || [""])[0];
+
   return {
-    name,
-    handle: handle || (replyTo.match(/@[\w_]+/) || [""])[0],
+    name: resolvedName,
+    handle: resolvedHandle,
     tweetText: truncateAtWord(combinedText, 1400),
-    tweetLang: validLangNode?.getAttribute?.("lang") || "",
+    tweetLang: resolvedTweetLang,
     translatedFromLang,
     isAutoTranslated,
     isTruncated: false,
     timestamp: transScope ? extractPostTimestamp(transScope, excludeBelowComposer) : "",
+    timestampIso: transScope ? extractPostTimestampIso(transScope, excludeBelowComposer) : "",
+    statusId: transScope ? extractPostStatusId(transScope, excludeBelowComposer) : "",
     articleTitle: "",
     pollOptions: "",
     quotedText: "",
@@ -2246,7 +3345,7 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
     mainImageCount: imageUrls.length,
     mediaType: transScope ? detectMediaType(transScope, excludeBelowComposer, "", "") : "",
     replyTo,
-    composerMode: detectComposerMode(replyBox, panel, replyTo),
+    composerMode: modalMode,
     parentContext: "",
     selfThreadContinuation: "",
     topReplies: "",
@@ -2255,12 +3354,19 @@ function contextFromVisibleComposer(replyBox, composerReplyTo = "") {
 
 function enrichIfTextMissing(extracted, replyBox, composerReplyTo) {
   if (!extracted) return extracted;
+  const hasImages = Array.isArray(extracted.imageUrls) && extracted.imageUrls.length > 0;
+  // Image-only, card-only, and alt-text posts already have valid content — never scan above into an unrelated parent tweet
   const missingText =
-    !extracted.tweetText && !extracted.articleTitle && !extracted.quotedText && !extracted.pollOptions;
+    !extracted.tweetText &&
+    !extracted.articleTitle &&
+    !extracted.quotedText &&
+    !extracted.pollOptions &&
+    !extracted.cardSummary &&
+    !extracted.imageAlt &&
+    !hasImages;
   const expectsMedia =
     extracted.mediaType === "Image/Chart Post" || extracted.mediaType === "Video Post";
-  const missingExpectedImages =
-    expectsMedia && (!Array.isArray(extracted.imageUrls) || extracted.imageUrls.length === 0);
+  const missingExpectedImages = expectsMedia && !hasImages;
 
   // Never scan surrounding timeline for images on a normal text-only post (prevents cross-tweet image pollution!)
   if (!missingText && !missingExpectedImages) {
@@ -2271,27 +3377,44 @@ function enrichIfTextMissing(extracted, replyBox, composerReplyTo) {
   const recovered = contextFromVisibleComposer(replyBox, composerReplyTo);
   if (!recovered) return extracted;
 
-  const sameAuthor =
-    !extracted.handle ||
-    !recovered.handle ||
-    extracted.handle.toLowerCase() === recovered.handle.toLowerCase();
+  // If the target tweet already has an author handle, require recovered.handle to match (never accept empty handle!)
+  let sameAuthor = extracted.handle
+    ? Boolean(
+        recovered.handle &&
+          extracted.handle.toLowerCase() === recovered.handle.toLowerCase()
+      )
+    : true;
+  if (
+    sameAuthor &&
+    extracted.statusId &&
+    recovered.statusId &&
+    extracted.statusId !== recovered.statusId
+  ) {
+    sameAuthor = false;
+  }
+  if (sameAuthor && postTimestampsConflict(extracted, recovered)) {
+    sameAuthor = false;
+  }
 
+  // Only copy text/lang metadata when text was actually missing (never on a missingExpectedImages-only pass!)
+  const canRecoverText = missingText && sameAuthor;
   return {
     ...extracted,
-    tweetText: extracted.tweetText || (sameAuthor ? recovered.tweetText : ""),
-    tweetLang: extracted.tweetLang || (sameAuthor ? recovered.tweetLang : ""),
-    name: extracted.name || recovered.name,
-    handle: extracted.handle || recovered.handle,
-    translatedFromLang: extracted.translatedFromLang || (sameAuthor ? recovered.translatedFromLang : ""),
-    isAutoTranslated: extracted.isAutoTranslated || (sameAuthor ? recovered.isAutoTranslated : false),
+    tweetText: extracted.tweetText || (canRecoverText ? recovered.tweetText : ""),
+    tweetLang: extracted.tweetLang || (canRecoverText ? recovered.tweetLang : ""),
+    name: extracted.name || (sameAuthor ? recovered.name : ""),
+    handle: extracted.handle || (sameAuthor ? recovered.handle : ""),
+    translatedFromLang:
+      extracted.translatedFromLang || (canRecoverText ? recovered.translatedFromLang : ""),
+    isAutoTranslated:
+      extracted.isAutoTranslated || (canRecoverText ? recovered.isAutoTranslated : false),
     communityNote: extracted.communityNote || (sameAuthor ? recovered.communityNote : ""),
     imageAlt: extracted.imageAlt || (sameAuthor ? recovered.imageAlt : ""),
-    imageUrls:
-      Array.isArray(extracted.imageUrls) && extracted.imageUrls.length > 0
-        ? extracted.imageUrls
-        : sameAuthor
-          ? recovered.imageUrls || []
-          : [],
+    imageUrls: hasImages
+      ? extracted.imageUrls
+      : sameAuthor
+        ? recovered.imageUrls || []
+        : [],
     mainImageCount:
       extracted.mainImageCount ||
       (sameAuthor && Array.isArray(recovered.imageUrls) ? recovered.imageUrls.length : 0),
@@ -2304,73 +3427,641 @@ function filterTopLevelTweets(nodes) {
   return nodes.filter((el) => !nodes.some((other) => other !== el && other.contains(el)));
 }
 
-// X's Reply Modal ([role="dialog"]) hides the target tweet's attached photos/charts/cards/polls to save space.
-// Match the modal's tweet back to its full <article> on the page behind the modal so Vision sees the actual chart/image!
-function enrichModalFromUnderlyingTweet(extracted, dialog) {
-  if (!extracted || !dialog || typeof document.querySelectorAll !== "function") {
-    return extracted;
-  }
-  const hasImgs = Array.isArray(extracted.imageUrls) && extracted.imageUrls.length > 0;
-  if (hasImgs && extracted.cardSummary && extracted.quotedText) {
-    return extracted;
+function findActiveModalForBox(replyBox) {
+  if (!replyBox) return null;
+  const direct = replyBox.closest?.('[role="dialog"], dialog[open], [aria-modal="true"]');
+  if (direct) return direct;
+
+  const layerCard = replyBox.closest?.("#layers > div");
+  if (
+    layerCard &&
+    layerCard.querySelector?.(
+      '[data-testid="app-bar-close"], [aria-label="Close"], #modal-header, [data-testid="tweetButton"]'
+    )
+  ) {
+    // Return layerCard directly (direct closest('[role="dialog"]') already proved replyBox is not inside any child dialog)
+    return layerCard;
   }
 
-  const targetHandle = String(extracted.handle || "").trim().toLowerCase();
-  const normModalText = normalizeForCompare(extracted.tweetText || "");
-  if (!targetHandle && normModalText.length < 12) {
-    return extracted;
+  if (typeof replyBox.getBoundingClientRect === "function" && typeof document.querySelectorAll === "function") {
+    const r = replyBox.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      const openModal = [...document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]')].find(
+        (d) => {
+          const dr = d.getBoundingClientRect();
+          return (
+            dr.width > 120 &&
+            dr.height > 120 &&
+            dr.left <= r.right &&
+            dr.right >= r.left &&
+            dr.top <= r.bottom &&
+            dr.bottom >= r.top - 40
+          );
+        }
+      );
+      if (openModal) return openModal;
+    }
   }
+  return null;
+}
 
-  const pageScope = document.querySelector('[data-testid="primaryColumn"], main') || document;
-  const pageArticles = filterTopLevelTweets(
-    [
-      ...pageScope.querySelectorAll('article[data-testid="tweet"], article, div[data-testid="tweet"]'),
-    ].filter((el) => !dialog.contains(el) && !el.closest?.('[data-testid="sidebarColumn"], aside'))
+function clearLastClickedReplySnapshot() {
+  lastClickedReplySnapshot = null;
+}
+
+function handleGlobalShortcutSnapshotReset(event) {
+  try {
+    if (!lastClickedReplySnapshot) return;
+    const key = String(event?.key || "").toLowerCase();
+    if (key === "escape") {
+      clearLastClickedReplySnapshot();
+      return;
+    }
+    // Never clear snapshot on modified shortcuts like our own Alt+R or browser Ctrl+R / Cmd+R
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    // Pressing X's unmodified keyboard shortcuts ('r' to reply, 'n' for new post) outside an editor opens a modal without clicking
+    if (key === "r" || key === "n") {
+      const active = document.activeElement;
+      const inEditable = Boolean(
+        active &&
+          (active.matches?.("input, textarea, select") ||
+            active.isContentEditable ||
+            active.closest?.('[contenteditable="true"], [contenteditable="plaintext-only"]'))
+      );
+      if (!inEditable) {
+        clearLastClickedReplySnapshot();
+      }
+    }
+  } catch (e) {}
+}
+
+// Capture source tweet context at the exact moment user clicks the Reply icon on any timeline/thread post,
+// so Instant Reply Popups ALWAYS retain full post text, original language, translation metadata, and media!
+function captureSourceTweetOnReplyClick(event) {
+  try {
+    const target = event?.target;
+    if (!target || target.nodeType !== Node.ELEMENT_NODE) return;
+    const btn = target.closest?.(
+      'button, [role="button"], [role="menuitem"], a[href="/compose/post"], a[href="/compose/tweet"]'
+    );
+    if (!btn) return;
+    const testId = btn.getAttribute("data-testid") || "";
+    if (/tweetButton/i.test(testId) || btn.classList?.contains("x-ai-reply-button")) return;
+
+    const aria = `${btn.getAttribute("aria-label") || ""} ${testId}`;
+    const btnText = cleanText(btn.textContent || "");
+    const combinedLabel = `${aria} ${btnText}`;
+    // Check reply-visibility / non-reply-action controls BEFORE the generic role="menuitem" reset so clicking "Everyone" / "Accounts you follow" / "Hide reply" never wipes lastClickedReplySnapshot
+    const isReplyRestrictionOrSettings =
+      /replyRestriction|\b(?:everyone|everyone can reply|anyone can reply|who can reply|change who can reply|accounts you follow|verified accounts|only accounts you mention|hide reply|unhide reply|reply settings|view hidden replies|tout le monde|qui peut répondre|comptes que vous suivez|jeder|wer antworten darf|qualquer pessoa|quem pode responder|herkes|kimler yanıtlayabilir)\b|semua orang|akun yang anda ikuti|akun terverifikasi|hanya akun yang anda sebut|siapa yang dapat membalas|sembunyikan balasan|全員|フォローしているアカウント|認証済みアカウント|返信できる|返信を非表示|谁可以回复|所有人都可以回复|隐藏回复|隱藏回覆|답글을 달 수 있는|모든 사람이 답글|답글\s*숨기기|cualquier persona|cuentas que sigues|cuentas verificadas|solo cuentas que mencionas|quién puede responder|ocultar respuesta|все пользователи|الجميع/i.test(
+        combinedLabel
+      );
+    if (isReplyRestrictionOrSettings) return;
+
+    // Immediately invalidate stale reply snapshot when opening New Post, Quote, or closing/discarding any modal
+    if (
+      testId === "SideNav_NewTweet_Button" ||
+      testId === "app-bar-close" ||
+      testId === "confirmationSheetConfirm" ||
+      testId === "retweet" ||
+      btn.matches?.('a[href="/compose/post"], a[href="/compose/tweet"]') ||
+      btn.getAttribute?.("role") === "menuitem"
+    ) {
+      clearLastClickedReplySnapshot();
+      return;
+    }
+
+    const modalLayer =
+      btn.closest?.('[role="dialog"], dialog[open], [aria-modal="true"]') ||
+      (() => {
+        const layerCard = btn.closest?.("#layers > div");
+        if (
+          layerCard &&
+          layerCard.querySelector?.(
+            '[data-testid="app-bar-close"], [data-testid="swipe-to-dismiss"], [aria-label="Close"], [aria-label="閉じる"], [aria-label="Tutup"], [aria-label="Cerrar"], [aria-label="Fermer"], [aria-label="Schließen"], [aria-label="Fechar"], [aria-label="关闭"], [aria-label="關閉"], [aria-label="닫기"], #modal-header, [data-testid="tweetButton"], [data-testid^="tweetTextarea"], .DraftEditor-root'
+          )
+        ) {
+          return layerCard;
+        }
+        return null;
+      })();
+    const inComposerModal = Boolean(modalLayer);
+    if (btn.closest?.('[data-testid="toolBar"], [data-testid^="tweetTextarea"], .DraftEditor-root')) return;
+    const inTweetActionBar = inComposerModal
+      ? Boolean(btn.closest?.('article [role="group"], [data-testid="tweet"] [role="group"]'))
+      : Boolean(btn.closest?.('[role="group"]'));
+    // Allow explicit data-testid="reply" inside lightbox modals (even without <article>); block generic modal buttons outside tweet action bars
+    if (inComposerModal && testId !== "reply" && !inTweetActionBar) return;
+
+    const isReplyIcon =
+      testId === "reply" ||
+      (inTweetActionBar && /\b(reply|balas|responder|répondre|antworten)\b|返信|回复|回覆|답글/i.test(aria));
+    if (!isReplyIcon) return;
+
+    // If pointerdown already captured this exact button click <1s ago, avoid wiping it if React detached postNode on click
+    if (
+      event?.type === "click" &&
+      lastClickedReplySnapshot &&
+      lastClickedReplySnapshot.sourceBtn === btn &&
+      Date.now() - lastClickedReplySnapshot.at < 1000
+    ) {
+      return;
+    }
+
+    // Always clear any prior tweet snapshot BEFORE capturing the newly clicked tweet
+    clearLastClickedReplySnapshot();
+
+    const postNode =
+      btn.closest?.('article[data-testid="tweet"], article, div[data-testid="tweet"], [data-testid="cellInnerDiv"]') ||
+      (() => {
+        let cur = btn.parentElement;
+        for (let d = 0; cur && d < 8; d += 1, cur = cur.parentElement) {
+          if (cur.tagName === "MAIN" || cur.tagName === "BODY" || cur.getAttribute?.("data-testid") === "primaryColumn") {
+            break;
+          }
+          if (cur.querySelector?.('a[href^="/"]') && cleanText(cur.textContent || "").length > 24) {
+            return cur;
+          }
+          if (modalLayer && cur === modalLayer) break;
+        }
+        return modalLayer &&
+          modalLayer.querySelector?.('a[href^="/"], [data-testid="User-Name"], img[src*="pbs.twimg.com/"]')
+          ? modalLayer
+          : null;
+      })();
+
+    if (!postNode) return;
+    const snapshot = extractDataFromArticle(postNode);
+    if (
+      snapshot &&
+      (snapshot.tweetText ||
+        snapshot.articleTitle ||
+        snapshot.pollOptions ||
+        snapshot.quotedText ||
+        snapshot.cardSummary ||
+        snapshot.imageAlt ||
+        (snapshot.imageUrls && snapshot.imageUrls.length > 0))
+    ) {
+      lastClickedReplySnapshot = {
+        data: snapshot,
+        at: Date.now(),
+        statusId: snapshot.statusId || "",
+        sourceBtn: btn,
+      };
+    }
+  } catch (e) {}
+}
+
+function extractReplyHandles(replyToStr) {
+  const handles = new Set();
+  const matches = String(replyToStr || "").match(/@[A-Za-z0-9_]{1,15}/g) || [];
+  for (const m of matches) {
+    handles.add(m.toLowerCase());
+  }
+  return handles;
+}
+
+function mergeModalWithSourceTweet(base, source) {
+  if (!source) return base;
+  if (!base) {
+    return { ...source };
+  }
+  const baseImgs = Array.isArray(base.imageUrls) && base.imageUrls.length > 0;
+  const mergedImages = baseImgs ? base.imageUrls : source.imageUrls || [];
+  // allowShort=true so short valid tweets ("GM", "LOL", "Yes", "LFG") from [data-testid="tweetText"] are never wiped
+  const baseCleanText = isNonBodyUiLine(base.tweetText || "", base.name, base.handle, true)
+    ? ""
+    : base.tweetText || "";
+
+  const baseCode = (l) => {
+    const c = String(l || "").trim().toLowerCase().split(/[-_]/)[0];
+    return c === "in" ? "id" : c;
+  };
+  const baseLangBase = baseCode(base.tweetLang);
+  const srcLangBase = baseCode(source.tweetLang);
+  const origFromBase = baseCode(base.translatedFromLang || source.translatedFromLang);
+  const srcIsForeignLang = Boolean(
+    srcLangBase && srcLangBase !== "en" && !/^(und|zxx|qme|qht|qct|qam|art)$/.test(srcLangBase)
+  );
+  const srcIsNonLatin = NON_LATIN_SCRIPT_RE.test(source.tweetText || "");
+  const baseIsNonLatin = NON_LATIN_SCRIPT_RE.test(baseCleanText);
+  const baseAuto = Boolean(base.isAutoTranslated);
+  const sourceAuto = Boolean(source.isAutoTranslated);
+  const anyAutoTranslated = baseAuto || sourceAuto;
+
+  // When X explicitly reports translatedFromLang and base is already in that original language while source is not,
+  // base IS the original post and source is an auto-translation — never overwrite original base with translated source!
+  const baseMatchesOrigLang = Boolean(origFromBase && baseLangBase === origFromBase);
+  const srcMatchesOrigLang = Boolean(origFromBase && srcLangBase === origFromBase);
+  const preferBaseOriginal = Boolean(baseCleanText && baseMatchesOrigLang && !srcMatchesOrigLang);
+
+  // When X auto-translates a CJK/non-English post into longer English inside the Instant Reply Modal,
+  // ALWAYS prefer the original source tweet text & original non-English tweetLang over the translated English modal text
+  // (unless base is already proven to be the original post!).
+  const preferSourceOriginal = Boolean(
+    !preferBaseOriginal &&
+      !(origFromBase === "en" && !baseIsNonLatin && (!baseLangBase || baseLangBase === "en")) &&
+      (source.tweetText || srcIsForeignLang) &&
+      ((srcMatchesOrigLang && !baseMatchesOrigLang) ||
+        (baseAuto && !sourceAuto && Boolean(source.tweetText)) ||
+        (!(sourceAuto && !baseAuto) &&
+          ((srcIsForeignLang && (!baseLangBase || baseLangBase === "en")) ||
+            (srcIsNonLatin && !baseIsNonLatin))))
   );
 
-  const modalSample = normModalText.slice(0, Math.min(36, normModalText.length));
+  const choseSourceText = Boolean(
+    source.tweetText &&
+      !preferBaseOriginal &&
+      (preferSourceOriginal || !baseCleanText || source.tweetText.length > baseCleanText.length)
+  );
+  const bestText = choseSourceText ? source.tweetText : baseCleanText;
+
+  const detectCoarseScript = (txt) => {
+    const s = String(txt || "");
+    if (!s) return "";
+    if (/[\u3040-\u30ff\uff66-\uff9f]/.test(s)) return "ja";
+    if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(s)) return "ko";
+    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(s)) return "cjk";
+    if (/[\u0400-\u04ff]/.test(s)) return "cyr";
+    if (/[\u0600-\u06ff\u0750-\u077f]/.test(s)) return "ar";
+    if (/[\u0e00-\u0e7f]/.test(s)) return "th";
+    if (/[\u0900-\u097f]/.test(s)) return "hi";
+    return /[A-Za-z\u00C0-\u024F]/.test(s) ? "latin" : "";
+  };
+
+  // Never stamp mismatched tweetLang (e.g. translated "ko"/"es"/"ja") across auto-translated or non-overlapping/cross-script texts!
+  const normCmp = (s) =>
+    typeof normalizeForCompare === "function"
+      ? normalizeForCompare(s)
+      : String(s || "").replace(/[\u200B-\u200D\uFEFF\s]+/g, "").toLowerCase();
+  const stripTrailingEllipsis = (s) => String(s || "").replace(/(?:\.{2,}|…)+$/, "");
+  const textsOverlap = (a, b) => {
+    const ca = stripTrailingEllipsis(a);
+    const cb = stripTrailingEllipsis(b);
+    if (typeof normalizedTextsOverlap === "function") return normalizedTextsOverlap(ca, cb);
+    if (!ca || !cb) return false;
+    if (ca.length < 4 || cb.length < 4) return ca === cb;
+    const len = Math.min(32, ca.length, cb.length);
+    return cb.includes(ca.slice(0, len)) || ca.includes(cb.slice(0, len));
+  };
+  const srcScript = detectCoarseScript(source.tweetText || "");
+  const baseScript = detectCoarseScript(baseCleanText);
+  const scriptsCompatible = Boolean(!srcScript || !baseScript || srcScript === baseScript);
+  const textsMatch = Boolean(
+    !baseCleanText || !source.tweetText || textsOverlap(normCmp(baseCleanText), normCmp(source.tweetText))
+  );
+  const canShareLangAcrossSides = Boolean(!anyAutoTranslated && scriptsCompatible && textsMatch);
+  const bestLang = preferSourceOriginal
+    ? srcIsForeignLang
+      ? source.tweetLang
+      : canShareLangAcrossSides
+        ? base.tweetLang || source.tweetLang || ""
+        : source.tweetLang || ""
+    : choseSourceText
+      ? source.tweetLang || (canShareLangAcrossSides ? base.tweetLang || "" : "")
+      : base.tweetLang || (canShareLangAcrossSides ? source.tweetLang || "" : "");
+
+  return {
+    ...base,
+    name: base.name || source.name || "",
+    handle: base.handle || source.handle || "",
+    tweetText: bestText,
+    // Preserve original post language & auto-translation metadata from the timeline tweet!
+    tweetLang: bestLang,
+    translatedFromLang: base.translatedFromLang || source.translatedFromLang || "",
+    isAutoTranslated: anyAutoTranslated,
+    isTruncated: Boolean(base.isTruncated || source.isTruncated),
+    timestamp: base.timestamp || source.timestamp || "",
+    timestampIso: base.timestampIso || source.timestampIso || "",
+    statusId: base.statusId || source.statusId || "",
+    articleTitle: base.articleTitle || source.articleTitle || "",
+    pollOptions: base.pollOptions || source.pollOptions || "",
+    quotedText: base.quotedText || source.quotedText || "",
+    quotedLang: base.quotedLang || source.quotedLang || "",
+    cardSummary: base.cardSummary || source.cardSummary || "",
+    communityNote: base.communityNote || source.communityNote || "",
+    imageAlt: base.imageAlt || source.imageAlt || "",
+    imageUrls: mergedImages,
+    mainImageCount: baseImgs ? base.mainImageCount : source.mainImageCount || mergedImages.length,
+    mediaType: base.mediaType || source.mediaType || "",
+  };
+}
+
+// X's Instant Reply Modal ([role="dialog"]) hides media/translation banners and on redesigned DOMs may omit testids.
+// Match the modal back to (1) the exact clicked source tweet snapshot or (2) its underlying <article>/cell on the page!
+// Loose body-text overlap between two normalized strings (short 1-3 char posts require exact equality)
+function normalizedTextsOverlap(a, b, maxCmp = 32) {
+  if (!a || !b) return false;
+  if (a.length < 4 || b.length < 4) return a === b;
+  const cmpLen = Math.min(maxCmp, a.length, b.length);
+  return b.includes(a.slice(0, cmpLen)) || a.includes(b.slice(0, cmpLen));
+}
+
+function enrichModalFromUnderlyingTweet(extracted, dialog, composerReplyTo = "") {
+  if (!dialog) return extracted;
+
+  const replyHandles = extractReplyHandles(composerReplyTo || extracted?.replyTo || "");
+  const firstReplyHandle = replyHandles.values().next().value || "";
+  const explicitHandle = String(extracted?.handle || "").trim().toLowerCase();
+  const targetHandle = explicitHandle || firstReplyHandle;
+  const targetHandleMatches = (candidateHandle) => {
+    const ch = String(candidateHandle || "").trim().toLowerCase();
+    if (!ch) return false;
+    if (explicitHandle) return ch === explicitHandle;
+    if (replyHandles.size > 0) return replyHandles.has(ch);
+    return false;
+  };
+  const cleanModalText =
+    extracted?.tweetText && !isNonBodyUiLine(extracted.tweetText, extracted.name, extracted.handle, true)
+      ? extracted.tweetText
+      : "";
+  const normModalText = normalizeForCompare(cleanModalText);
+  const modalStatusId = String(extracted?.statusId || "").trim();
+
+  const snapshotAgeMs = lastClickedReplySnapshot ? Date.now() - lastClickedReplySnapshot.at : Infinity;
+  // A fresh click snapshot for a DIFFERENT tweet invalidates any prior snapshot bound to a reused modal container
+  const hasFreshDifferentClickSnap = Boolean(
+    lastClickedReplySnapshot &&
+      snapshotAgeMs >= 0 &&
+      snapshotAgeMs < 15000 &&
+      lastClickedReplySnapshot.data &&
+      lastClickedReplySnapshot.data !== modalBoundSnapshotMap.get(dialog)
+  );
+  if (hasFreshDifferentClickSnap) {
+    modalBoundSnapshotMap.delete(dialog);
+    modalBoundMetaMap.delete(dialog);
+  }
+
+  // Reuse a snapshot bound to THIS dialog (e.g. on Regenerate) ONLY after re-validating it: persistent "#layers > div"
+  // wrappers and React-reused [role="dialog"] nodes can host a DIFFERENT tweet's modal later
+  const boundSnap = modalBoundSnapshotMap.get(dialog);
+  if (boundSnap) {
+    const boundMeta = modalBoundMetaMap.get(dialog);
+    const boundStatusId = String(boundSnap.statusId || "").trim();
+    const boundHandle = String(boundSnap.handle || "").trim().toLowerCase();
+    const normBoundText = normalizeForCompare(boundSnap.tweetText || "");
+    let boundValid;
+    if (modalStatusId && boundStatusId) {
+      boundValid = modalStatusId === boundStatusId;
+    } else if (targetHandle && boundHandle && !targetHandleMatches(boundHandle)) {
+      boundValid = false;
+    } else if (postTimestampsConflict(extracted, boundSnap)) {
+      boundValid = false;
+    } else {
+      const handleOk = Boolean(targetHandle && boundHandle && targetHandleMatches(boundHandle));
+      let textOk = true;
+      if (normModalText && normBoundText && !normalizedTextsOverlap(normModalText, normBoundText)) {
+        const sameAutoTranslatedModalText = Boolean(
+          boundMeta &&
+            boundMeta.snap === boundSnap &&
+            boundMeta.normModalText &&
+            boundMeta.normModalText === normModalText
+        );
+        textOk = Boolean(
+          sameAutoTranslatedModalText ||
+            (extracted?.isAutoTranslated && postTimestampsMatch(extracted, boundSnap))
+        );
+      } else if (normModalText && !normBoundText) {
+        textOk = false;
+      }
+      boundValid = textOk && (handleOk || (normModalText && normalizedTextsOverlap(normModalText, normBoundText)));
+    }
+    if (boundValid) {
+      return mergeModalWithSourceTweet(extracted, boundSnap);
+    }
+    modalBoundSnapshotMap.delete(dialog);
+    modalBoundMetaMap.delete(dialog);
+  }
+
+  // 1. Check fresh click-captured source tweet snapshot (strict 15s handoff TTL + positive anchor required)
+  if (lastClickedReplySnapshot && snapshotAgeMs >= 0 && snapshotAgeMs < 15000) {
+    const snap = lastClickedReplySnapshot.data;
+    const snapHandle = String(snap?.handle || "").trim().toLowerCase();
+    const snapStatusId = String(snap?.statusId || lastClickedReplySnapshot.statusId || "").trim();
+    const normSnapText = normalizeForCompare(snap?.tweetText || "");
+
+    // An exact statusId match is authoritative; otherwise reject on different statusId, ISO timestamp, or non-empty handle
+    const statusMatches = Boolean(modalStatusId && snapStatusId && modalStatusId === snapStatusId);
+    const statusConflict = Boolean(modalStatusId && snapStatusId && modalStatusId !== snapStatusId);
+    const timestampConflict = !statusMatches && postTimestampsConflict(extracted, snap);
+    const handleConflict = !statusMatches && Boolean(targetHandle && snapHandle && !targetHandleMatches(snapHandle));
+
+    if (!statusConflict && !timestampConflict && !handleConflict) {
+      const handleExact = Boolean(targetHandle && snapHandle && targetHandleMatches(snapHandle));
+      const textOverlap = normalizedTextsOverlap(normModalText, normSnapText);
+
+      // Reject cross-tweet mismatches: modal has text (even 1-3 chars) while snapshot was image-only
+      const modalHasTextSnapEmpty = normModalText.length > 0 && normSnapText.length === 0;
+
+      let matched = false;
+      if (statusMatches) {
+        matched = true;
+      } else if (handleExact) {
+        if (normModalText.length > 0 && normSnapText.length > 0) {
+          if (textOverlap) {
+            matched = true;
+          } else {
+            // Allow fresh click-captured snapshot when X auto-translated the Instant Reply Modal across scripts/languages (zero literal substring overlap)
+            const scriptDivergence =
+              NON_LATIN_SCRIPT_RE.test(snap?.tweetText || "") !== NON_LATIN_SCRIPT_RE.test(cleanModalText);
+            const autoTransSignal = Boolean(
+              snap?.isAutoTranslated || extracted?.isAutoTranslated || scriptDivergence
+            );
+            const timestampExact = postTimestampsMatch(extracted, snap);
+            if (autoTransSignal && (timestampExact || snapshotAgeMs < 4000)) {
+              matched = true;
+            }
+          }
+        } else if (!modalHasTextSnapEmpty) {
+          // Modal has no text (stripped Instant Reply Popup / image/poll-only modal) + exact same handle + no conflicts
+          matched = true;
+        }
+      } else if (!targetHandle && normModalText.length >= 12 && normSnapText.length >= 12 && textOverlap) {
+        // Redesigned modal without handle, verified via strong body text overlap
+        matched = true;
+      }
+
+      if (matched) {
+        modalBoundSnapshotMap.set(dialog, snap);
+        modalBoundMetaMap.set(dialog, { snap, normModalText });
+        clearLastClickedReplySnapshot();
+        return mergeModalWithSourceTweet(extracted, snap);
+      }
+    }
+  }
+
+  if (typeof document.querySelectorAll !== "function") {
+    return extracted;
+  }
+  if (!targetHandle && normModalText.length < 12 && !modalStatusId) {
+    return extracted;
+  }
+
+  // 2. Scan underlying timeline/status page behind the modal (supports both <article> and redesigned cellInnerDiv)
+  const pageScope = document.querySelector('[data-testid="primaryColumn"], main') || document;
+  let rawCandidates = [
+    ...pageScope.querySelectorAll('article[data-testid="tweet"], article, div[data-testid="tweet"]'),
+  ].filter((el) => !dialog.contains(el) && !el.closest?.('[data-testid="sidebarColumn"], aside'));
+
+  if (rawCandidates.length === 0) {
+    rawCandidates = [...pageScope.querySelectorAll('[data-testid="cellInnerDiv"]')].filter(
+      (el) => !dialog.contains(el) && !el.closest?.('[data-testid="sidebarColumn"], aside')
+    );
+  }
+
+  const pageArticles = filterTopLevelTweets(rawCandidates);
+  const modalFirstImg = Array.isArray(extracted?.imageUrls) && extracted.imageUrls[0] ? extracted.imageUrls[0] : "";
+  const modalPoll = String(extracted?.pollOptions || "").trim();
+  const modalCard = String(extracted?.cardSummary || "").trim();
+  const sameAuthorCandidates = [];
 
   for (const art of pageArticles) {
     const pageUser = parseUserBlock(art, findQuoteContainer(art));
     const pageHandle = String(pageUser.handle || "").trim().toLowerCase();
-    if (targetHandle && pageHandle && pageHandle !== targetHandle) continue;
+    if (targetHandle && pageHandle && !targetHandleMatches(pageHandle)) continue;
 
     const pageData = extractDataFromArticle(art);
     if (!pageData) continue;
+    const finalPageHandle = String(pageData.handle || pageHandle || "").trim().toLowerCase();
+    if (targetHandle && finalPageHandle && !targetHandleMatches(finalPageHandle)) continue;
 
-    const normPageText = normalizeForCompare(pageData.tweetText || "");
-    let isSameTweet = false;
-    if (modalSample.length >= 12 && normPageText.length >= 12) {
-      const pageSample = normPageText.slice(0, Math.min(36, normPageText.length));
-      isSameTweet = normPageText.includes(modalSample) || normModalText.includes(pageSample);
-    } else if (targetHandle && pageHandle === targetHandle && normModalText === normPageText) {
-      isSameTweet =
-        !extracted.timestamp || !pageData.timestamp || extracted.timestamp === pageData.timestamp;
+    if (modalStatusId && pageData.statusId && modalStatusId !== pageData.statusId) continue;
+    if (modalStatusId && pageData.statusId && modalStatusId === pageData.statusId) {
+      return mergeModalWithSourceTweet(extracted, pageData);
     }
 
-    if (!isSameTweet) continue;
+    const normPageText = normalizeForCompare(pageData.tweetText || "");
+    if (normModalText.length > 0) {
+      // When the modal has readable tweet text (even 1-3 chars like "gm"/"やばい"), NEVER match a textless or mismatched tweet
+      if (normPageText.length > 0) {
+        const isMatch =
+          normModalText.length < 4 || normPageText.length < 4
+            ? normModalText === normPageText
+            : (() => {
+                const cmpLen = Math.min(36, normModalText.length, normPageText.length);
+                return (
+                  normPageText.includes(normModalText.slice(0, cmpLen)) ||
+                  normModalText.includes(normPageText.slice(0, cmpLen))
+                );
+              })();
+        if (isMatch) {
+          return mergeModalWithSourceTweet(extracted, pageData);
+        }
+      }
+      continue;
+    }
 
-    const mergedImages = hasImgs ? extracted.imageUrls : pageData.imageUrls || [];
-    return {
-      ...extracted,
-      tweetText:
-        pageData.tweetText && pageData.tweetText.length > (extracted.tweetText || "").length
-          ? pageData.tweetText
-          : extracted.tweetText,
-      articleTitle: extracted.articleTitle || pageData.articleTitle,
-      pollOptions: extracted.pollOptions || pageData.pollOptions,
-      quotedText: extracted.quotedText || pageData.quotedText,
-      quotedLang: extracted.quotedLang || pageData.quotedLang,
-      cardSummary: extracted.cardSummary || pageData.cardSummary,
-      communityNote: extracted.communityNote || pageData.communityNote,
-      imageAlt: extracted.imageAlt || pageData.imageAlt,
-      imageUrls: mergedImages,
-      mainImageCount: hasImgs ? extracted.mainImageCount : pageData.mainImageCount || mergedImages.length,
-      mediaType: extracted.mediaType || pageData.mediaType,
-    };
+    if (targetHandle && targetHandleMatches(finalPageHandle)) {
+      if (postTimestampsConflict(extracted, pageData)) continue;
+
+      // Explicit non-text media/poll/card fingerprint match immediately identifies the exact tweet
+      const imgMatch = Boolean(
+        modalFirstImg && Array.isArray(pageData.imageUrls) && pageData.imageUrls.includes(modalFirstImg)
+      );
+      const pollMatch = Boolean(modalPoll && pageData.pollOptions && pageData.pollOptions === modalPoll);
+      const cardMatch = Boolean(modalCard && pageData.cardSummary && pageData.cardSummary === modalCard);
+      if (imgMatch || pollMatch || cardMatch) {
+        return mergeModalWithSourceTweet(extracted, pageData);
+      }
+
+      sameAuthorCandidates.push(pageData);
+    }
+  }
+
+  // Only merge a handle-only match when there is strictly ONE unambiguous matching tweet by that author on the page
+  if (sameAuthorCandidates.length === 1) {
+    return mergeModalWithSourceTweet(extracted, sameAuthorCandidates[0]);
   }
 
   return extracted;
+}
+
+function hasReadablePostContent(ctx) {
+  return Boolean(
+    ctx &&
+      (ctx.tweetText ||
+        ctx.articleTitle ||
+        ctx.pollOptions ||
+        ctx.quotedText ||
+        ctx.cardSummary ||
+        ctx.imageAlt ||
+        (Array.isArray(ctx.imageUrls) && ctx.imageUrls.length > 0))
+  );
+}
+
+function resolveClosestModalPostScope(root, excluder, replyBox) {
+  if (!root || !replyBox || typeof root.querySelectorAll !== "function") return root;
+  const userBlocks = [...root.querySelectorAll('[data-testid="User-Name"]')].filter(
+    (el) => !matchesExclude(el, excluder) && isNodeAboveBox(el, replyBox)
+  );
+  if (userBlocks.length <= 1) return root;
+  const boxRect = replyBox.getBoundingClientRect?.();
+  const hasLiveBox = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+  let chosenUser = userBlocks[userBlocks.length - 1];
+  if (hasLiveBox) {
+    let bestDist = Infinity;
+    for (const u of userBlocks) {
+      const r = u.getBoundingClientRect?.();
+      if (r && r.width > 0 && r.height > 0) {
+        const dist = boxRect.top - r.bottom;
+        if (dist >= -28 && dist <= bestDist) {
+          bestDist = dist;
+          chosenUser = u;
+        }
+      }
+    }
+  }
+  let cur = chosenUser.parentElement;
+  let best = chosenUser;
+  while (cur && cur !== root && !cur.contains(replyBox)) {
+    const otherUsers = [...cur.querySelectorAll('[data-testid="User-Name"]')].filter(
+      (u) => u !== chosenUser && !matchesExclude(u, excluder)
+    );
+    if (otherUsers.length > 0) break;
+    best = cur;
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+// Identity-only context for a modal post whose body/media X stripped (never sent on its own — only used for matching)
+function buildModalIdentityStub(node, excluder, replyTo = "", replyBox = null) {
+  if (!node || typeof node.querySelectorAll !== "function") return null;
+  const targetNode = resolveClosestModalPostScope(node, excluder, replyBox);
+  const innerQuote = findQuoteContainer(targetNode, excluder);
+  const stubExclude = innerQuote
+    ? (el) => Boolean(innerQuote.contains(el) || matchesExclude(el, excluder))
+    : excluder;
+  const { name, handle } = parseUserBlock(targetNode, stubExclude);
+  const statusId = extractPostStatusId(targetNode, stubExclude);
+  if (!handle && !statusId) return null;
+  return {
+    name: name || "",
+    handle: handle || "",
+    tweetText: "",
+    tweetLang: "",
+    translatedFromLang: "",
+    isAutoTranslated: false,
+    isTruncated: false,
+    timestamp: extractPostTimestamp(targetNode, stubExclude),
+    timestampIso: extractPostTimestampIso(targetNode, stubExclude),
+    statusId,
+    articleTitle: "",
+    pollOptions: "",
+    quotedText: "",
+    quotedLang: "",
+    cardSummary: "",
+    communityNote: "",
+    imageAlt: "",
+    imageUrls: [],
+    mainImageCount: 0,
+    mediaType: "",
+    replyTo: replyTo || "",
+    composerMode: "reply",
+    parentContext: "",
+    selfThreadContinuation: "",
+    topReplies: "",
+  };
 }
 
 function getPostContext(replyBox) {
@@ -2383,6 +4074,8 @@ function getPostContext(replyBox) {
     isAutoTranslated: false,
     isTruncated: false,
     timestamp: "",
+    timestampIso: "",
+    statusId: "",
     articleTitle: "",
     pollOptions: "",
     quotedText: "",
@@ -2402,13 +4095,26 @@ function getPostContext(replyBox) {
 
   const composerReplyTo = extractComposerReplyTo(replyBox);
 
-  // 1. Modal Dialog (Reply / Quote Tweet / Thread Reply)
-  const dialog = replyBox.closest('[role="dialog"], dialog[open]');
+  // 1. Modal Dialog / Instant Reply Popup (Reply / Quote Tweet / Thread Reply)
+  const dialog = findActiveModalForBox(replyBox);
   if (dialog) {
-    const mode = detectComposerMode(replyBox, dialog, composerReplyTo);
-    const articles = filterTopLevelTweets([
-      ...dialog.querySelectorAll('article[data-testid="tweet"], article, div[data-testid="tweet"]'),
-    ]);
+    const modalComposerWrap = findComposerScope(replyBox, dialog);
+    const modalReplyTo = composerReplyTo || extractClosestReplyToAboveBox(dialog, replyBox, modalComposerWrap);
+    const mode = detectComposerMode(replyBox, dialog, modalReplyTo);
+
+    // Blank /compose/post or /compose/tweet modal (no replied post, no quote card) — never leak a stale snapshot
+    if (mode === "post") {
+      return { ...emptyContext, composerMode: "post" };
+    }
+
+    const modalExcluder = buildModalComposerExcluder(replyBox, modalComposerWrap, mode);
+
+    const articles =
+      mode === "quote"
+        ? []
+        : filterTopLevelTweets([
+            ...dialog.querySelectorAll('article[data-testid="tweet"], article, div[data-testid="tweet"]'),
+          ]);
     if (articles.length > 0) {
       const boxRect = replyBox.getBoundingClientRect();
       let chosenIdx = articles.length - 1;
@@ -2424,51 +4130,88 @@ function getPostContext(replyBox) {
       }
 
       let extracted = enrichIfTextMissing(
-        extractDataFromArticle(articles[chosenIdx]),
+        extractDataFromArticle(articles[chosenIdx], modalExcluder),
         replyBox,
-        composerReplyTo
+        modalReplyTo
       );
       if (extracted) {
         if (mode === "reply") {
-          extracted = enrichModalFromUnderlyingTweet(extracted, dialog);
+          extracted = enrichModalFromUnderlyingTweet(extracted, dialog, modalReplyTo);
         }
-        if (!extracted.replyTo && composerReplyTo) extracted.replyTo = composerReplyTo;
+        if (mode !== "quote" && !extracted.replyTo && modalReplyTo) extracted.replyTo = modalReplyTo;
         extracted.composerMode = mode;
         if (chosenIdx > 0) {
           extracted.parentContext = buildParentThreadSummary(articles.slice(0, chosenIdx));
         }
         return extracted;
       }
+
+      // Stripped Instant Reply Modal (image/video-only post rendered WITHOUT its media): keep the identity
+      // (handle / statusId / timestamp) so the click snapshot or underlying page tweet can still be matched
+      if (mode === "reply") {
+        const stub = buildModalIdentityStub(articles[chosenIdx], modalExcluder, modalReplyTo);
+        if (stub) {
+          const recovered = enrichModalFromUnderlyingTweet(stub, dialog, modalReplyTo);
+          if (recovered && recovered !== stub && hasReadablePostContent(recovered)) {
+            if (!recovered.replyTo && modalReplyTo) recovered.replyTo = modalReplyTo;
+            recovered.composerMode = mode;
+            if (chosenIdx > 0) {
+              recovered.parentContext = buildParentThreadSummary(articles.slice(0, chosenIdx));
+            }
+            return recovered;
+          }
+        }
+      }
     }
 
     let dialogFallback = enrichIfTextMissing(
-      extractContextFromDialogNonArticle(dialog, replyBox),
+      extractContextFromDialogNonArticle(dialog, replyBox, modalReplyTo),
       replyBox,
-      composerReplyTo
+      modalReplyTo
     );
     if (dialogFallback) {
       if (mode === "reply") {
-        dialogFallback = enrichModalFromUnderlyingTweet(dialogFallback, dialog);
+        dialogFallback = enrichModalFromUnderlyingTweet(dialogFallback, dialog, modalReplyTo);
       }
+      if (mode !== "quote" && !dialogFallback.replyTo && modalReplyTo) dialogFallback.replyTo = modalReplyTo;
       dialogFallback.composerMode = mode;
       return dialogFallback;
     }
-    let visibleDialog = contextFromVisibleComposer(replyBox, composerReplyTo);
-    if (visibleDialog) {
-      if (mode === "reply") {
-        visibleDialog = enrichModalFromUnderlyingTweet(visibleDialog, dialog);
+
+    let visibleDialog = contextFromVisibleComposer(replyBox, modalReplyTo);
+    if (mode === "reply" && (visibleDialog || modalReplyTo)) {
+      visibleDialog = enrichModalFromUnderlyingTweet(visibleDialog, dialog, modalReplyTo);
+    }
+    if (mode === "reply" && !visibleDialog) {
+      // Non-article stripped modal: recover via identity stub (handle/statusId/time) even without a "Replying to" banner
+      const stub = buildModalIdentityStub(dialog, modalExcluder, modalReplyTo, replyBox);
+      if (stub) {
+        const recovered = enrichModalFromUnderlyingTweet(stub, dialog, modalReplyTo);
+        if (recovered && recovered !== stub && hasReadablePostContent(recovered)) visibleDialog = recovered;
       }
+    }
+    if (visibleDialog) {
+      if (mode !== "quote" && !visibleDialog.replyTo && modalReplyTo) visibleDialog.replyTo = modalReplyTo;
       visibleDialog.composerMode = mode;
       return visibleDialog;
     }
     return emptyContext;
   }
 
-  // 2. Reply box directly inside <article>
+  // 2. Reply box directly inside <article> (exclude replyBox & its composer chrome so draft text never leaks into extraction)
   const ownArticle = replyBox.closest('article, div[data-testid="tweet"]');
   if (ownArticle) {
+    const ownComposerWrap = findComposerScope(replyBox, ownArticle);
+    const ownExcluder = (el) =>
+      Boolean(
+        el &&
+          (el === replyBox ||
+            replyBox.contains(el) ||
+            matchesExclude(el, ownComposerWrap) ||
+            el.closest?.(MODAL_COMPOSER_CHROME_SEL))
+      );
     const extracted = enrichIfTextMissing(
-      extractDataFromArticle(ownArticle),
+      extractDataFromArticle(ownArticle, ownExcluder),
       replyBox,
       composerReplyTo
     );
@@ -2487,8 +4230,7 @@ function getPostContext(replyBox) {
   );
 
   const boxRect = replyBox.getBoundingClientRect();
-  const replyHandleMatch = composerReplyTo.match(/@([A-Za-z0-9_]{1,15})/);
-  const targetHandleLower = replyHandleMatch ? `@${replyHandleMatch[1].toLowerCase()}` : "";
+  const replyHandles = extractReplyHandles(composerReplyTo);
 
   const statusMatch = location.pathname.match(/\/status\/(\d+)/);
   if (statusMatch) {
@@ -2502,9 +4244,9 @@ function getPostContext(replyBox) {
       const focalAboveComposer = focalRect.bottom <= boxRect.top + 120;
       const focalUser = parseUserBlock(mainFocalTweet, findQuoteContainer(mainFocalTweet));
       const handleMatchesFocal =
-        !targetHandleLower ||
+        replyHandles.size === 0 ||
         !focalUser.handle ||
-        focalUser.handle.toLowerCase() === targetHandleLower ||
+        replyHandles.has(focalUser.handle.toLowerCase()) ||
         boxRect.top - focalRect.bottom <= 220;
 
       if (focalAboveComposer && handleMatchesFocal) {
@@ -2544,9 +4286,9 @@ function getPostContext(replyBox) {
     const dist = boxRect.top - rect.bottom;
     if (dist < -80 || dist > 900) continue;
     let score = Math.max(0, dist);
-    if (targetHandleLower) {
+    if (replyHandles.size > 0) {
       const user = parseUserBlock(allTweets[i], findQuoteContainer(allTweets[i]));
-      if (user.handle && user.handle.toLowerCase() === targetHandleLower) {
+      if (user.handle && replyHandles.has(user.handle.toLowerCase())) {
         score -= 300;
       }
     }
@@ -2631,6 +4373,10 @@ function resolveLiveComposerForGroup(group) {
     const freshBox = findEditorNear(anchor);
     if (freshBox && freshBox.isConnected) {
       if (currentBox && currentBox !== freshBox) {
+        const prevGenerated = lastGeneratedByBox.get(currentBox);
+        if (prevGenerated && !lastGeneratedByBox.has(freshBox)) {
+          lastGeneratedByBox.set(freshBox, prevGenerated);
+        }
         boxButtonMap.delete(currentBox);
       }
       group.__xAiBox = freshBox;
@@ -2648,8 +4394,9 @@ function positionReplyGroup(group, box, openDialogs = null) {
 
   const dialogs = openDialogs || getActiveDialogs();
   if (dialogs.length > 0) {
-    const insideActiveDialog = dialogs.some((d) => d.contains(anchor));
-    if (!insideActiveDialog) {
+    // Only keep buttons inside the TOP-MOST active dialog so stacked modals (GIF picker, Schedule, Discard) are never pierced
+    const topDialog = dialogs[dialogs.length - 1];
+    if (!topDialog.contains(anchor)) {
       if (group.style.display !== "none") {
         group.style.display = "none";
       }
@@ -2732,8 +4479,8 @@ function repositionMountedGroups() {
 }
 
 function scheduleReposition() {
-  if (repositionRafId) return;
-  if (typeof requestAnimationFrame === "function") {
+  if (isInsertingText || repositionRafId) return;
+  if (typeof requestAnimationFrame === "function" && !document.hidden) {
     repositionRafId = requestAnimationFrame(() => {
       repositionRafId = null;
       if (!isInsertingText) repositionMountedGroups();
@@ -2746,7 +4493,9 @@ function scheduleReposition() {
 function shouldInjectForBox(box) {
   if (!box || !box.isConnected) return false;
   if (isDmOrNonReplySurface(box) || isGrokSurface(box)) return false;
-  if (!isComposerBox(box)) return false;
+  const isPlaceholderMatch = isPlaceholderDiscoveredBox(box);
+  if (!isComposerBox(box) && !isPlaceholderMatch) return false;
+  if (isPlaceholderMatch) return true;
   const label = `${box.getAttribute("aria-label") || ""} ${box.getAttribute("data-placeholder") || ""} ${box.textContent || ""}`;
   if (/post your reply|reply|quote|what.?s happening/i.test(label)) return true;
   if (box.closest('[role="dialog"], article, [data-testid="primaryColumn"], [data-testid="cellInnerDiv"]')) {
@@ -2780,16 +4529,42 @@ function setButtonVisualState(btn, state, langCode = "") {
   }
 }
 
+function hasAnyVisibleModalDialog() {
+  const candidates = document.querySelectorAll('[role="dialog"], dialog[open]');
+  for (const el of candidates) {
+    if (!el.isConnected) continue;
+    if (el.closest?.('[data-testid="DMDrawer"], [data-testid="HoverCard"], [data-testid="Dropdown"]')) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 120 && rect.height > 120) return true;
+  }
+  return false;
+}
+
 function cleanupOrphanButtons() {
+  const hasOpenDialogNow = hasAnyVisibleModalDialog();
+  if (hadOpenDialogLastCheck && !hasOpenDialogNow) {
+    clearLastClickedReplySnapshot();
+  }
+  hadOpenDialogLastCheck = hasOpenDialogNow;
+
   for (const group of mountedGroups) {
     const box = group.__xAiBox;
     const anchor = group.__xAiAnchor;
+    const groupBtn = group.querySelector?.(".x-ai-reply-button") || null;
+    const safeDeleteMap = (k) => {
+      if (!k) return;
+      if (!groupBtn || boxButtonMap.get(k) === groupBtn) {
+        boxButtonMap.delete(k);
+      }
+    };
     if (!group.isConnected || !anchor || !anchor.isConnected) {
       if (typeof group.__xAiClearMenuTimer === "function") group.__xAiClearMenuTimer();
       group.remove();
       mountedGroups.delete(group);
-      if (box) boxButtonMap.delete(box);
-      if (anchor) boxButtonMap.delete(anchor);
+      safeDeleteMap(box);
+      safeDeleteMap(anchor);
       continue;
     }
     // If React replaced the editor while keeping the submit button, re-bind the live editor
@@ -2799,8 +4574,8 @@ function cleanupOrphanButtons() {
         if (typeof group.__xAiClearMenuTimer === "function") group.__xAiClearMenuTimer();
         group.remove();
         mountedGroups.delete(group);
-        if (box) boxButtonMap.delete(box);
-        if (anchor) boxButtonMap.delete(anchor);
+        safeDeleteMap(box);
+        safeDeleteMap(anchor);
       }
     }
   }
@@ -2841,7 +4616,7 @@ function isSubmitButton(el) {
 }
 
 function findReplyActionButtons(root) {
-  if (/^\/messages(\/|$)|\/i\/grok|\/grok/i.test(location.pathname)) return [];
+  if (/^\/messages(\/|$)/i.test(location.pathname) || isGrokChatRoute()) return [];
   const scope = root && (root.querySelectorAll || root instanceof ShadowRoot) ? root : document;
   if (!hasAnyComposerHintInDom(scope)) return [];
 
@@ -2896,10 +4671,16 @@ function findEditorNear(anchor) {
     if (direct && isComposerBox(direct)) return direct;
 
     const editable = node.querySelector?.(
-      '[contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], textarea'
+      '[contenteditable="true"], [contenteditable="plaintext-only"], textarea'
     );
     if (editable && !isDmOrNonReplySurface(editable) && !isGrokSurface(editable)) {
-      if (isComposerBox(editable) || editable.tagName === "TEXTAREA") return editable;
+      if (
+        isComposerBox(editable) ||
+        isPlaceholderDiscoveredBox(editable) ||
+        (isEligiblePlaceholderEditable(editable) && findComposerFromPlaceholder(node).includes(editable))
+      ) {
+        return editable;
+      }
     }
 
     // Stop after inspecting the immediate dialog, article, or tweet cell boundary
@@ -2913,43 +4694,79 @@ function findEditorNear(anchor) {
     }
   }
   // Only return anchor if it is itself a valid composer element, otherwise null
-  if (isComposerBox(anchor)) return anchor;
+  if (isComposerBox(anchor) || isPlaceholderDiscoveredBox(anchor)) return anchor;
   return null;
 }
 
-function insertButtonIntoReplyBoxes() {
+function insertButtonIntoReplyBoxes(options = {}) {
+  const allowPlaceholderWalk = options.allowPlaceholderWalk !== false;
   cleanupOrphanButtons();
 
   const anchors = findReplyActionButtons(document);
-  const replyBoxes = anchors.length > 0 ? [] : queryComposerBoxes(document);
-  if (replyBoxes.length === 0 && anchors.length === 0) return;
+  const anchorTargets = anchors
+    .map((anchor) => ({ box: findEditorNear(anchor), anchor }))
+    .filter((t) => Boolean(t.box));
+  const coveredBoxes = new Set(anchorTargets.map((t) => t.box));
+
+  // Always check for composers not covered by a matched submit button anchor (fixes suppressed fallback discovery)
+  const extraBoxes = queryComposerBoxes(document, allowPlaceholderWalk).filter(
+    (box) => !coveredBoxes.has(box)
+  );
+  // Clear dirty flag ONLY when placeholder walk actually ran (never drop pending mutations for bare placeholder composers)
+  if (allowPlaceholderWalk) {
+    domDirtySinceLastScan = false;
+  }
+  const targets = [
+    ...anchorTargets,
+    ...extraBoxes.map((box) => ({ box, anchor: null })),
+  ];
+  if (targets.length === 0) return;
 
   injectStyles();
 
-  // Phase 1: Batch DOM reads
+  const openDialogs = getActiveDialogs();
+  // Phase 1: Batch DOM reads & upgrade late-mounting anchors in-place (prevents duplicate buttons on same composer)
   const pendingMounts = [];
-  const seenAnchors = new Set();
-  const targets = anchors.length
-    ? anchors.map((anchor) => ({ box: findEditorNear(anchor), anchor }))
-    : replyBoxes.map((box) => ({ box, anchor: null }));
+  const seenKeys = new Set();
+  const seenBoxes = new Set();
 
   for (const target of targets) {
     const box = target.box;
     const anchor = target.anchor;
-    // Skip if findEditorNear could not locate a valid editor for this anchor
     if (anchor && !box) continue;
     const key = anchor || box;
-    if (!key || seenAnchors.has(key)) continue;
-    seenAnchors.add(key);
-    const existing = boxButtonMap.get(key);
-    if (existing && existing.isConnected) continue;
+    if (!key || seenKeys.has(key) || (box && seenBoxes.has(box))) continue;
+
+    const existingAnchorBtn = anchor ? boxButtonMap.get(anchor) : null;
+    if (existingAnchorBtn && existingAnchorBtn.isConnected) {
+      seenKeys.add(key);
+      if (box) seenBoxes.add(box);
+      continue;
+    }
+
+    const existingBoxBtn = box ? boxButtonMap.get(box) : null;
+    if (existingBoxBtn && existingBoxBtn.isConnected) {
+      // Upgrade an existing fallback group (mounted when box appeared before anchor) in-place instead of duplicating
+      if (anchor) {
+        const existingGroup = existingBoxBtn.closest?.(".x-ai-reply-group");
+        if (existingGroup) {
+          existingGroup.__xAiAnchor = anchor;
+          boxButtonMap.set(anchor, existingBoxBtn);
+          positionReplyGroup(existingGroup, box, openDialogs);
+        }
+      }
+      seenKeys.add(key);
+      if (box) seenBoxes.add(box);
+      continue;
+    }
+
     if (box && !shouldInjectForBox(box) && !anchor) continue;
+    seenKeys.add(key);
+    if (box) seenBoxes.add(box);
     pendingMounts.push({ box: box || anchor, anchor });
   }
 
   if (pendingMounts.length === 0) return;
-
-  const openDialogs = getActiveDialogs();
 
   // Phase 2: Batch DOM writes
   for (let i = 0; i < pendingMounts.length; i++) {
@@ -3034,6 +4851,11 @@ function insertButtonIntoReplyBoxes() {
     angleBar.addEventListener("mouseenter", openAngleMenu);
     group.addEventListener("mouseenter", openAngleMenu);
     group.addEventListener("mouseleave", scheduleCloseAngleMenu);
+    group.addEventListener("focusout", (e) => {
+      if (!e.relatedTarget || !group.contains(e.relatedTarget)) {
+        scheduleCloseAngleMenu();
+      }
+    });
 
     btn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -3091,14 +4913,50 @@ function stripMatchingOuterQuotes(text) {
     ["『", "』"],
     ["`", "`"],
   ];
+  const isInternalApostrophe = (str, idx) =>
+    idx > 0 &&
+    idx < str.length - 1 &&
+    /[\p{L}]/u.test(str[idx - 1]) &&
+    /[\p{L}]/u.test(str[idx + 1]);
+
   let changed = true;
   while (changed && s.length >= 2) {
     changed = false;
     for (const [open, close] of pairs) {
-      if (s.startsWith(open) && s.endsWith(close)) {
-        s = s.slice(open.length, s.length - close.length).trim();
-        changed = true;
-        break;
+      if (!s.startsWith(open) || !s.endsWith(close)) continue;
+      if (open === close) {
+        let hasMidClose = false;
+        for (let i = open.length; i < s.length - close.length; i++) {
+          if (s[i] === close) {
+            if (close === "'" && isInternalApostrophe(s, i)) continue;
+            hasMidClose = true;
+            break;
+          }
+        }
+        if (!hasMidClose) {
+          s = s.slice(open.length, s.length - close.length).trim();
+          changed = true;
+          break;
+        }
+      } else {
+        let depth = 0;
+        let wrapsWhole = true;
+        for (let i = 0; i < s.length; i++) {
+          if (s[i] === open) depth += 1;
+          else if (s[i] === close) {
+            if (close === "’" && isInternalApostrophe(s, i)) continue;
+            depth -= 1;
+          }
+          if (depth === 0 && i < s.length - 1) {
+            wrapsWhole = false;
+            break;
+          }
+        }
+        if (wrapsWhole && depth === 0) {
+          s = s.slice(open.length, s.length - close.length).trim();
+          changed = true;
+          break;
+        }
       }
     }
   }
@@ -3112,6 +4970,9 @@ function extractMessageContentString(raw) {
       .map((part) => {
         if (typeof part === "string") return part;
         if (part && typeof part === "object") {
+          if (typeof part.type === "string" && /^(?:thinking|reasoning)/i.test(part.type)) {
+            return "";
+          }
           return typeof part.text === "string"
             ? part.text
             : typeof part.content === "string"
@@ -3121,65 +4982,194 @@ function extractMessageContentString(raw) {
         return "";
       })
       .filter(Boolean)
-      .join(" ");
+      .join("\n");
   }
   return "";
 }
 
+const CONTENT_ANY_HEADER_RE =
+  /^\s*(?:>\s*|#{1,4}\s*)?[*_`"'“‘]{0,3}(?:(?:[-*•]|\d+[.)])\s*)?[*_`"'“‘]{0,3}(?:INTENT|HOOK|POINT|INTI|要点|REPLY|BALASAN|返信|回复|回覆|답글)[*_`"'”’]{0,3}\s*[:：]/i;
+const CONTENT_REPLY_HEADER_RE =
+  /^\s*(?:>\s*|#{1,4}\s*)?[*_`"'“‘]{0,3}(?:(?:[-*•]|\d+[.)])\s*)?[*_`"'“‘]{0,3}(?:REPLY|BALASAN|返信|回复|回覆|답글)[*_`"'”’]{0,3}\s*[:：](?:[*_`"'”’]{1,3}(?=\s|$))?\s*(.*)$/i;
+
 function cleanModelReply(rawText) {
   let cleaned = extractMessageContentString(rawText);
-  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "");
-  cleaned = cleaned.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "");
-
+  let prevThink = "";
+  let tg = 0;
+  while (cleaned !== prevThink && tg < 8) {
+    prevThink = cleaned;
+    cleaned = cleaned
+      .replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "")
+      .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking\s*>/gi, "");
+    tg += 1;
+  }
+  if (/<\/(?:think|thinking)\s*>/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^[\s\S]*<\/(?:think|thinking)\s*>/i, "");
+  }
   if (/<think\b|<thinking\b/i.test(cleaned)) {
     return "";
   }
 
-  // Defensive strip if structured INTENT / HOOK / POINT / REPLY lines ever slip through
-  const replyLineMatch = cleaned.match(
-    /(?:^|\n)\s*\*{0,2}(?:REPLY|BALASAN|返信|回复|回覆|답글)\*{0,2}\s*[:：]\s*\*{0,2}\s*([^\n]+)/i
-  );
-  if (replyLineMatch && replyLineMatch[1]) {
-    cleaned = replyLineMatch[1];
-  } else if (/^\s*\*{0,2}(?:INTENT|HOOK|POINT|INTI|要点)\*{0,2}\s*[:：]/i.test(cleaned)) {
+  // Defensive strip if structured INTENT / HOOK / POINT / REPLY lines (including bullets/numbers/wrappers or bare REPLY:) ever slip through
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let replyIdx = -1;
+  let replyMatch = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(CONTENT_REPLY_HEADER_RE);
+    if (m) {
+      replyIdx = i;
+      replyMatch = m;
+      break;
+    }
+  }
+
+  if (replyIdx >= 0 && replyMatch) {
+    const parts = [];
+    const inlineBody = String(replyMatch[1] || "").trim();
+    if (inlineBody) parts.push(inlineBody);
+    for (let j = replyIdx + 1; j < lines.length; j++) {
+      if (CONTENT_ANY_HEADER_RE.test(lines[j])) break;
+      if (/^[*_`]+$/.test(lines[j])) continue;
+      parts.push(lines[j]);
+    }
+    cleaned = parts.join(" ");
+    if (!cleaned.trim()) return "";
+  } else if (lines.some((line) => CONTENT_ANY_HEADER_RE.test(line))) {
     return "";
   }
 
-  cleaned = stripMatchingOuterQuotes(
-    cleaned
-      .replace(/\r?\n+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-  )
-    .replace(/[.。!！]+$/g, "")
+  cleaned = cleaned
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
+
+  // Converge balanced quotes, whole-line bold/italic, unbalanced stray markdown, and trailing sentence punctuation
+  let prevClean = "";
+  let cg = 0;
+  while (cleaned && cleaned !== prevClean && cg < 6) {
+    prevClean = cleaned;
+    cleaned = cleaned.replace(/[.。!！]+$/g, "").trim();
+    cleaned = stripMatchingOuterQuotes(cleaned);
+    if (cleaned.startsWith("***") && cleaned.endsWith("***") && cleaned.length > 6 && cleaned.indexOf("***", 3) === cleaned.length - 3) {
+      cleaned = cleaned.slice(3, -3).trim();
+    } else if (cleaned.startsWith("**") && cleaned.endsWith("**") && cleaned.length > 4 && cleaned.indexOf("**", 2) === cleaned.length - 2) {
+      cleaned = cleaned.slice(2, -2).trim();
+    } else if (cleaned.startsWith("*") && cleaned.endsWith("*") && !cleaned.startsWith("**") && !cleaned.endsWith("**") && cleaned.length > 2 && cleaned.indexOf("*", 1) === cleaned.length - 1) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    const boldCount = (cleaned.match(/\*\*/g) || []).length;
+    if (boldCount % 2 === 1) {
+      if (cleaned.endsWith("**")) cleaned = cleaned.slice(0, -2).trim();
+      else if (cleaned.startsWith("**")) cleaned = cleaned.slice(2).trim();
+    }
+    const singleStars = (cleaned.replace(/\*\*/g, "").match(/\*/g) || []).length;
+    if (singleStars % 2 === 1) {
+      if (cleaned.endsWith("*") && !cleaned.endsWith("**")) cleaned = cleaned.slice(0, -1).trim();
+      else if (cleaned.startsWith("*") && !cleaned.startsWith("**")) cleaned = cleaned.slice(1).trim();
+    }
+    cleaned = cleaned.replace(/[.。!！]+$/g, "").trim();
+    cg += 1;
+  }
 
   return dedupeRepeatedText(cleaned);
 }
 
-function classifyEditorDraft(box) {
+function computeCharBigramDice(a, b) {
+  const sa = normalizeForCompare(a);
+  const sb = normalizeForCompare(b);
+  // Require >= 3 normalized chars so 2-char strings ("gm"/"いい") don't falsely match 3-char seeds ("gme"/"いいえ")
+  if (sa.length < 3 || sb.length < 3) return 0;
+  const countsA = new Map();
+  let totalA = 0;
+  for (let i = 0; i < sa.length - 1; i++) {
+    const bg = sa.slice(i, i + 2);
+    countsA.set(bg, (countsA.get(bg) || 0) + 1);
+    totalA += 1;
+  }
+  let shared = 0;
+  let totalB = 0;
+  for (let i = 0; i < sb.length - 1; i++) {
+    const bg = sb.slice(i, i + 2);
+    totalB += 1;
+    const avail = countsA.get(bg) || 0;
+    if (avail > 0) {
+      shared += 1;
+      countsA.set(bg, avail - 1);
+    }
+  }
+  return totalA + totalB > 0 ? (2 * shared) / (totalA + totalB) : 0;
+}
+
+const LAST_GENERATED_TTL_MS = 10 * 60 * 1000;
+let translationPreviewSeq = 0;
+
+function buildPostFingerprint(post) {
+  if (!post || typeof post !== "object") return "";
+  if (post.statusId) return `id:${post.statusId}`;
+  const bodyKey = normalizeForCompare(
+    post.tweetText || post.articleTitle || post.quotedText || post.pollOptions || post.cardSummary || post.imageAlt || ""
+  ).slice(0, 48);
+  const handleKey = String(post.handle || "").trim().toLowerCase();
+  if (!handleKey && !bodyKey) return "";
+  return `${handleKey}|${bodyKey}`;
+}
+
+function classifyEditorDraft(box, currentPostKey = "") {
   const current = getEditorText(box);
-  if (!current || current.length < 3) {
+  if (!current) {
     return { previousDraft: "", userSeed: "" };
   }
   const last = lastGeneratedByBox.get(box);
-  if (last && last.text) {
+  const lastValid = Boolean(
+    last &&
+      (last.text || (Array.isArray(last.recentTexts) && last.recentTexts.length > 0)) &&
+      (!last.at || Date.now() - last.at <= LAST_GENERATED_TTL_MS) &&
+      (!currentPostKey || !last.postKey || last.postKey === currentPostKey)
+  );
+  if (lastValid) {
+    const candidateTexts = Array.isArray(last.recentTexts) && last.recentTexts.length > 0
+      ? last.recentTexts
+      : [last.text];
     const normCur = normalizeForCompare(current);
-    const normLast = normalizeForCompare(last.text);
-    if (normCur === normLast) {
-      return { previousDraft: current.slice(0, 180), userSeed: "" };
+    const toWordSet = (s) =>
+      new Set(
+        String(s || "")
+          .toLowerCase()
+          .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 2)
+      );
+    const curWords = toWordSet(current);
+
+    for (const prevText of candidateTexts) {
+      if (!prevText) continue;
+      const normLast = normalizeForCompare(prevText);
+      // Check exact match BEFORE minLen so Regenerate works even on 1-2 char AI replies ("gm", "gn", "fr", "草")
+      if (normCur && normCur === normLast) {
+        return { previousDraft: current.slice(0, 180), userSeed: "" };
+      }
+      // Treat minor edits of the last AI reply as a regenerate request (supports BOTH space-delimited & space-free CJK/Thai!)
+      const lastWords = toWordSet(prevText);
+      let sharedWords = 0;
+      for (const w of curWords) {
+        if (lastWords.has(w)) sharedWords += 1;
+      }
+      const wordOverlap =
+        curWords.size > 0 && lastWords.size > 0
+          ? sharedWords / Math.max(curWords.size, lastWords.size)
+          : 0;
+      const bigramDice = computeCharBigramDice(current, prevText);
+      if (Math.max(wordOverlap, bigramDice) >= 0.55) {
+        return { previousDraft: current.slice(0, 180), userSeed: "" };
+      }
     }
-    // Treat minor edits of the last AI reply as a regenerate request rather than a user seed
-    const curWords = new Set(current.toLowerCase().split(/\s+/).filter((w) => w.length >= 2));
-    const lastWords = new Set(last.text.toLowerCase().split(/\s+/).filter((w) => w.length >= 2));
-    let shared = 0;
-    for (const w of curWords) {
-      if (lastWords.has(w)) shared += 1;
-    }
-    const overlap = curWords.size > 0 ? shared / Math.max(curWords.size, lastWords.size) : 0;
-    if (overlap >= 0.55) {
-      return { previousDraft: current.slice(0, 180), userSeed: "" };
-    }
+  }
+  const minSeedLen = NON_LATIN_SCRIPT_RE.test(current) ? 2 : 3;
+  if (current.length < minSeedLen) {
+    return { previousDraft: "", userSeed: "" };
   }
   // Short non-AI draft typed by the user acts as a guided direction seed
   if (current.length <= 160) {
@@ -3190,8 +5180,10 @@ function classifyEditorDraft(box) {
 
 function showForeignTranslationPreview(replyText, langCode, langLabel) {
   if (!settingsCache.translationPreview) return;
-  if (!langCode || langCode === "en" || langCode === "same") return;
+  const isSameWithNonLatin = langCode === "same" && NON_LATIN_SCRIPT_RE.test(String(replyText || ""));
+  if (!langCode || langCode === "en" || (langCode === "same" && !isSameWithNonLatin)) return;
 
+  const reqSeq = ++translationPreviewSeq;
   try {
     chrome.runtime.sendMessage(
       {
@@ -3201,11 +5193,12 @@ function showForeignTranslationPreview(replyText, langCode, langLabel) {
         model: settingsCache.model,
         timeoutMs: 20000,
         replyText,
-        sourceLang: langLabel || langCode,
+        sourceLang: isSameWithNonLatin ? "non-English" : langLabel || langCode,
       },
       (res) => {
+        if (reqSeq !== translationPreviewSeq) return;
         if (chrome.runtime.lastError || !res || !res.ok || !res.translation) return;
-        const tag = String(langCode).toUpperCase();
+        const tag = isSameWithNonLatin ? "AUTO" : String(langCode).toUpperCase();
         showToast(res.translation, {
           type: "translate",
           title: `Reply Meaning (${tag} → EN)`,
@@ -3219,6 +5212,7 @@ function showForeignTranslationPreview(replyText, langCode, langLabel) {
 async function generateText(box, btn, mountContainer, angle = "auto") {
   let succeeded = false;
   let acquiredLock = false;
+  let enteredLoading = false;
 
   try {
     if (isGenerating) {
@@ -3238,6 +5232,10 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
       });
       return;
     }
+
+    // Acquire global lock synchronously BEFORE any await (prevents double-click / double Alt+R race across await loadSettings())
+    isGenerating = true;
+    acquiredLock = true;
 
     if (!settingsLoaded) {
       await loadSettings();
@@ -3280,13 +5278,14 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
       return;
     }
 
-    isGenerating = true;
-    acquiredLock = true;
+    enteredLoading = true;
+    translationPreviewSeq += 1;
     setButtonVisualState(btn, "loading");
 
     const timeoutMs = Math.round(clampTimeoutSec(settingsCache.timeout) * 1000);
     const selectedAngle = angle && angle !== "auto" ? angle : "auto";
-    const { previousDraft, userSeed } = classifyEditorDraft(box);
+    const postKey = buildPostFingerprint(post);
+    const { previousDraft, userSeed } = classifyEditorDraft(box, postKey);
 
     const result = await sendMessageSafe(
       {
@@ -3302,7 +5301,7 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
         userSeed,
         post,
       },
-      Math.min(timeoutMs * 2 + 30000, 360000)
+      Math.min(timeoutMs * 2 + 25000, 280000)
     );
 
     // Update rate limit timestamp regardless of success/failure to prevent spam
@@ -3315,13 +5314,84 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
     }
 
     if (!result.ok) {
-      const rawErr = result.data?.error;
-      let msg = "Upstream API error";
-      if (typeof rawErr === "string" && rawErr.trim()) msg = rawErr;
-      else if (rawErr?.message) msg = rawErr.message;
-      else if (typeof rawErr?.error === "string") msg = rawErr.error;
-      else if (rawErr) msg = JSON.stringify(rawErr).slice(0, 180);
-      throw new Error(`HTTP ${result.status} — ${msg}`);
+      const errRoot = Array.isArray(result.data) ? result.data[0] : result.data;
+      const rawErr = errRoot?.error;
+      let msg = "";
+      if (typeof rawErr === "string" && rawErr.trim()) msg = rawErr.trim();
+      else if (typeof rawErr?.message === "string" && rawErr.message.trim()) msg = rawErr.message.trim();
+      else if (typeof rawErr?.error === "string" && rawErr.error.trim()) msg = rawErr.error.trim();
+      else if (typeof rawErr?.code === "string" && rawErr.code.trim()) msg = `Code: ${rawErr.code.trim()}`;
+      else if (typeof errRoot?.message === "string" && errRoot.message.trim()) {
+        msg = errRoot.message.trim().slice(0, 180);
+      } else if (typeof errRoot?.detail === "string" && errRoot.detail.trim()) {
+        msg = errRoot.detail.trim().slice(0, 180);
+      } else if (Array.isArray(errRoot?.detail) && errRoot.detail.length > 0) {
+        const namedParts = errRoot.detail
+          .map((d) => {
+            if (typeof d === "string") return d.trim();
+            if (d && typeof d === "object") {
+              if (typeof d.msg === "string" && d.msg.trim()) return d.msg.trim();
+              if (typeof d.message === "string" && d.message.trim()) return d.message.trim();
+              if (d.msg && typeof d.msg === "object") {
+                try {
+                  const s = JSON.stringify(d.msg);
+                  if (s && s !== "{}" && s !== "[]") return s;
+                } catch (e) {}
+              }
+              if (d.message && typeof d.message === "object") {
+                try {
+                  const s = JSON.stringify(d.message);
+                  if (s && s !== "{}" && s !== "[]") return s;
+                } catch (e) {}
+              }
+            }
+            return "";
+          })
+          .filter(Boolean)
+          .join("; ")
+          .trim();
+        if (namedParts) msg = namedParts.slice(0, 180);
+      } else if (errRoot?.detail && typeof errRoot.detail === "object") {
+        if (typeof errRoot.detail.message === "string" && errRoot.detail.message.trim()) {
+          msg = errRoot.detail.message.trim().slice(0, 180);
+        } else if (typeof errRoot.detail.msg === "string" && errRoot.detail.msg.trim()) {
+          msg = errRoot.detail.msg.trim().slice(0, 180);
+        } else {
+          try {
+            const serialized = JSON.stringify(errRoot.detail).slice(0, 180);
+            if (serialized && serialized !== "{}" && serialized !== "[]") msg = serialized;
+          } catch (e) {}
+        }
+      }
+      if (!msg && rawErr && typeof rawErr === "object") {
+        try {
+          const serialized = JSON.stringify(rawErr).slice(0, 180);
+          if (serialized && serialized !== "{}" && serialized !== "[]") msg = serialized;
+        } catch (e) {}
+      }
+      if (!msg && Array.isArray(errRoot?.detail) && errRoot.detail.length > 0) {
+        const fallbackParts = errRoot.detail
+          .map((d) => {
+            if (d && typeof d === "object") {
+              try {
+                const s = JSON.stringify(d);
+                if (s && s !== "{}" && s !== "[]") return s;
+              } catch (e) {}
+            }
+            return "";
+          })
+          .filter(Boolean)
+          .join("; ")
+          .trim();
+        if (fallbackParts) msg = fallbackParts.slice(0, 180);
+      }
+      if (!msg && typeof errRoot?._raw === "string" && errRoot._raw.trim()) {
+        msg = errRoot._raw.trim().slice(0, 180);
+      }
+      if (!msg && typeof result.data === "string" && result.data.trim()) {
+        msg = result.data.trim().slice(0, 180);
+      }
+      throw new Error(`HTTP ${result.status} — ${msg || "Upstream API error"}`);
     }
 
     const messageObj = result.data?.choices?.[0]?.message;
@@ -3335,8 +5405,10 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
 
     if (!replyText) {
       if (
+        result.reasoningTruncated ||
         messageObj?.reasoning_content ||
-        /<think\b|<thinking\b/i.test(String(rawReply || ""))
+        messageObj?.reasoning ||
+        /<\/?(?:think|thinking)\b/i.test(String(rawReply || ""))
       ) {
         throw new Error(
           "Reasoning model ran out of tokens before writing the final reply. Try again or switch to a faster model."
@@ -3345,7 +5417,12 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
       throw new Error("Model returned an empty response.");
     }
 
-    const insertResult = await insertTextProperly(box, replyText, mountContainer);
+    const insertResult = await insertTextProperly(
+      box,
+      replyText,
+      mountContainer,
+      btn?.closest?.(".x-ai-reply-group") || null
+    );
     if (!insertResult || !insertResult.ok) {
       const reasonMsg =
         insertResult?.method === "focus_failed"
@@ -3359,13 +5436,30 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
       return;
     }
 
+    const liveBox = insertResult.box || box;
+    const prevRec = (liveBox && lastGeneratedByBox.get(liveBox)) || (box && lastGeneratedByBox.get(box)) || null;
+    const prevRecent =
+      insertResult.method === "clipboard" &&
+      prevRec &&
+      (!prevRec.at || Date.now() - prevRec.at <= LAST_GENERATED_TTL_MS) &&
+      (!postKey || !prevRec.postKey || prevRec.postKey === postKey)
+        ? (Array.isArray(prevRec.recentTexts) && prevRec.recentTexts.length > 0
+            ? prevRec.recentTexts
+            : prevRec.text
+              ? [prevRec.text]
+              : []
+          ).slice(-2)
+        : [];
+    const recentTexts = [...new Set([...prevRecent, replyText])];
+    const generatedRecord = { text: replyText, recentTexts, at: Date.now(), postKey };
+    if (liveBox) lastGeneratedByBox.set(liveBox, generatedRecord);
+    if (box && box !== liveBox) lastGeneratedByBox.set(box, generatedRecord);
+
     if (insertResult.method === "clipboard") {
       showToast("Reply copied to clipboard — press Ctrl+V in the reply box to paste.", {
         type: "info",
         duration: 6000,
       });
-    } else {
-      lastGeneratedByBox.set(box, { text: replyText, at: Date.now() });
     }
 
     succeeded = true;
@@ -3405,7 +5499,7 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
     if (acquiredLock) {
       isGenerating = false;
     }
-    if (!succeeded) {
+    if (!succeeded && enteredLoading) {
       setButtonVisualState(btn, "idle");
     }
   }
@@ -3416,8 +5510,17 @@ async function generateText(box, btn, mountContainer, angle = "auto") {
 // ═══════════════════════════════════════════════════════════════
 function waitFrames(ms = 24) {
   return new Promise((resolve) => {
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => setTimeout(resolve, ms));
+    // Never stall on requestAnimationFrame when tab is in background (rAF pauses when document.hidden === true)
+    if (typeof requestAnimationFrame === "function" && !document.hidden) {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(done, Math.max(ms + 50, 80));
+      requestAnimationFrame(() => setTimeout(done, ms));
     } else {
       setTimeout(resolve, ms);
     }
@@ -3433,7 +5536,8 @@ function getEditorText(el) {
 }
 
 function selectAllInEditor(el) {
-  if (!el) return;
+  // Never steal focus or hijack Selection on a detached or unfocused editor — focus may now be in Search/DM
+  if (!isEditorFocusedAndConnected(el)) return;
   if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
     el.focus();
     el.select();
@@ -3451,18 +5555,22 @@ function selectAllInEditor(el) {
   } catch (e) {}
   try {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) {
+    if ((!sel || sel.isCollapsed) && isEditorFocusedAndConnected(el)) {
       document.execCommand("selectAll", false, null);
     }
   } catch (e) {}
 }
 
 async function clearEditorContent(el) {
+  if (!el || !el.isConnected) return false;
   if (getEditorText(el).length === 0) return true;
+  // Detached editors report stale textContent — abort instead of running document-level delete commands
+  const alive = () => Boolean(el && el.isConnected);
 
   // Attempt 1: Explicit Range selection + beforeinput(deleteContentBackward) (Lexical / modern Draft.js)
   selectAllInEditor(el);
   await waitFrames(28);
+  if (!alive()) return false;
   try {
     el.dispatchEvent(
       new InputEvent("beforeinput", {
@@ -3474,20 +5582,26 @@ async function clearEditorContent(el) {
     );
   } catch (e) {}
   await waitFrames(28);
+  if (!alive()) return false;
   if (getEditorText(el).length === 0) return true;
 
-  // Attempt 2: Explicit Range selection + execCommand("delete")
+  // Attempt 2: Explicit Range selection + execCommand("delete") — ONLY while our editor still holds focus
   selectAllInEditor(el);
   await waitFrames(24);
-  try {
-    document.execCommand("delete", false, null);
-  } catch (e) {}
+  if (!alive()) return false;
+  if (isEditorFocusedAndConnected(el)) {
+    try {
+      document.execCommand("delete", false, null);
+    } catch (e) {}
+  }
   await waitFrames(28);
+  if (!alive()) return false;
   if (getEditorText(el).length === 0) return true;
 
   // Attempt 3: Explicit Range selection + Backspace key event + delete
   selectAllInEditor(el);
   await waitFrames(24);
+  if (!alive()) return false;
   try {
     el.dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -3499,7 +5613,9 @@ async function clearEditorContent(el) {
         cancelable: true,
       })
     );
-    document.execCommand("delete", false, null);
+    if (isEditorFocusedAndConnected(el)) {
+      document.execCommand("delete", false, null);
+    }
     el.dispatchEvent(
       new KeyboardEvent("keyup", {
         key: "Backspace",
@@ -3511,6 +5627,7 @@ async function clearEditorContent(el) {
     );
   } catch (e) {}
   await waitFrames(28);
+  if (!alive()) return false;
   if (getEditorText(el).length === 0) return true;
 
   // Attempt 4: Leave entire editor content selected so paste/insert replaces it instead of appending
@@ -3536,18 +5653,115 @@ function normalizeForCompare(str) {
     .toLowerCase();
 }
 
+function isConcatenatedEditorText(actual, expected) {
+  const normActual = normalizeForCompare(actual);
+  const normExpected = normalizeForCompare(expected);
+  if (!normActual || !normExpected) return false;
+  return (
+    normActual.length > normExpected.length &&
+    (normActual.includes(normExpected) ||
+      (normExpected.length >= 8 && normActual.includes(normExpected.slice(0, 8))))
+  );
+}
+
 function editorHasExpectedText(actual, expected) {
   const normActual = normalizeForCompare(actual);
   const normExpected = normalizeForCompare(expected);
   if (!normActual || !normExpected) return false;
-  if (normActual.length < Math.max(1, Math.floor(normExpected.length * 0.65))) return false;
-  const headSample = normExpected.slice(0, Math.min(10, normExpected.length));
-  if (!normActual.includes(headSample)) return false;
-  if (normExpected.length > 14) {
-    const tailSample = normExpected.slice(-Math.min(8, normExpected.length));
-    if (!normActual.includes(tailSample)) return false;
+  // Never accept concatenated old+new drafts or doubled replies (even 1-char leftovers!)
+  if (isConcatenatedEditorText(actual, expected)) return false;
+  // Short replies (<=10 chars): require exact match so un-cleared short drafts cannot slip through
+  if (normExpected.length <= 10) {
+    return normActual === normExpected;
   }
+  const minLen = Math.max(1, Math.floor(normExpected.length * 0.65));
+  const maxLen = Math.min(normExpected.length + 2, Math.ceil(normExpected.length * 1.05));
+  if (normActual.length < minLen || normActual.length > maxLen) return false;
+  const headSample = normExpected.slice(0, Math.min(10, normExpected.length));
+  const tailSample = normExpected.slice(-Math.min(8, normExpected.length));
+  if (!normActual.startsWith(headSample) || !normActual.endsWith(tailSample)) return false;
   return true;
+}
+
+function isEditorFocusedAndConnected(el) {
+  if (!el || !el.isConnected) return false;
+  const active = document.activeElement;
+  return Boolean(active === el || (active && el.contains(active)));
+}
+
+async function tryInsertTextPipeline(el, text, expectedClean) {
+  if (!el || !el.isConnected) return false;
+
+  // 1. ClipboardEvent paste (preserves Draft.js & Lexical internal state)
+  try {
+    const prevented = dispatchPasteText(el, text);
+    await waitFrames(28);
+    if (!el.isConnected) return false;
+    let afterPaste = getEditorText(el);
+    if (!editorHasExpectedText(afterPaste, expectedClean) && prevented) {
+      await waitFrames(65);
+      if (!el.isConnected) return false;
+      afterPaste = getEditorText(el);
+    }
+    if (editorHasExpectedText(afterPaste, expectedClean)) {
+      return true;
+    }
+  } catch (e) {
+    console.warn("[X AI Reply] ClipboardEvent paste failed, trying fallback:", e);
+  }
+
+  if (!el.isConnected) return false;
+  // Ensure any leftover text stays selected before fallback insertion
+  if (getEditorText(el).length > 0) {
+    selectAllInEditor(el);
+    await waitFrames(16);
+    if (!el.isConnected) return false;
+  }
+
+  // 2. InputEvent-based insertion (modern editors including Lexical) — mirror paste's prevented async wait
+  try {
+    const inputEvent = new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: text,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    const beforeInputPrevented = !el.dispatchEvent(inputEvent);
+    await waitFrames(24);
+    if (!el.isConnected) return false;
+    let afterInput = getEditorText(el);
+    if (!editorHasExpectedText(afterInput, expectedClean) && beforeInputPrevented) {
+      await waitFrames(65);
+      if (!el.isConnected) return false;
+      afterInput = getEditorText(el);
+    }
+    if (editorHasExpectedText(afterInput, expectedClean)) {
+      return true;
+    }
+  } catch (e) {}
+
+  if (!el.isConnected) return false;
+  // Re-select any leftover text before execCommand so it replaces rather than appends
+  if (getEditorText(el).length > 0) {
+    selectAllInEditor(el);
+    await waitFrames(16);
+    if (!el.isConnected) return false;
+  }
+
+  // 3. execCommand("insertText") fallback — ONLY if el is still connected AND holds focus (never inject into Search/DM!)
+  if (isEditorFocusedAndConnected(el)) {
+    try {
+      document.execCommand("insertText", false, text);
+      await waitFrames(24);
+      if (!el.isConnected) return false;
+      if (editorHasExpectedText(getEditorText(el), expectedClean)) {
+        return true;
+      }
+    } catch (e) {}
+  }
+
+  return false;
 }
 
 async function copyToClipboardFallback(text) {
@@ -3557,28 +5771,55 @@ async function copyToClipboardFallback(text) {
       return true;
     }
   } catch (e) {}
+  let tmp = null;
+  const prevActive = document.activeElement;
   try {
-    const tmp = document.createElement("textarea");
+    tmp = document.createElement("textarea");
     tmp.value = text;
     tmp.setAttribute("readonly", "");
     tmp.style.position = "fixed";
     tmp.style.opacity = "0";
     tmp.style.pointerEvents = "none";
-    (document.body || document.documentElement).appendChild(tmp);
+    // Prefer modal native <dialog open:modal> (falling back to visible dialog[open]) so document.body inertness doesn't block copy
+    let modalDialogs = [];
+    if (typeof document.querySelectorAll === "function") {
+      try {
+        modalDialogs = [...document.querySelectorAll("dialog[open]:modal")].filter((d) => d.isConnected);
+      } catch (e) {}
+      if (modalDialogs.length === 0) {
+        modalDialogs = [...document.querySelectorAll("dialog[open]")].filter((d) => {
+          if (!d.isConnected) return false;
+          const r = d.getBoundingClientRect?.();
+          return !r || (r.width > 0 && r.height > 0);
+        });
+      }
+    }
+    const topNativeDialog = modalDialogs[modalDialogs.length - 1] || null;
+    (topNativeDialog || document.body || document.documentElement).appendChild(tmp);
+    tmp.focus?.({ preventScroll: true });
     tmp.select();
     const ok = document.execCommand("copy");
-    tmp.remove();
     return Boolean(ok);
   } catch (e) {
     return false;
+  } finally {
+    if (tmp && typeof tmp.remove === "function") tmp.remove();
+    try {
+      prevActive?.focus?.({ preventScroll: true });
+    } catch (e) {}
   }
 }
 
-async function insertTextProperly(el, text, fallbackScope) {
+async function insertTextProperly(el, text, fallbackScope, fallbackGroup = null) {
   const resolveLiveBox = () => {
     if (el && document.contains(el)) return el;
     if (fallbackScope && document.contains(fallbackScope)) {
-      return queryComposerBoxes(fallbackScope)[0] || null;
+      const found = queryComposerBoxes(fallbackScope)[0];
+      if (found) return found;
+    }
+    if (fallbackGroup && fallbackGroup.isConnected) {
+      const recovered = resolveLiveComposerForGroup(fallbackGroup);
+      if (recovered && document.contains(recovered)) return recovered;
     }
     return null;
   };
@@ -3601,35 +5842,49 @@ async function insertTextProperly(el, text, fallbackScope) {
   }
   observer.disconnect();
 
+  const insertIntoNativeInput = (targetEl) => {
+    targetEl.focus();
+    const proto =
+      targetEl.tagName === "TEXTAREA"
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (nativeSetter) nativeSetter.call(targetEl, text);
+    else targetEl.value = text;
+    targetEl.dispatchEvent(new Event("input", { bubbles: true }));
+    targetEl.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true, method: "inserted", box: targetEl };
+  };
+
   try {
     // Handle native <textarea> / <input> composers directly
     if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
-      el.focus();
-      const proto =
-        el.tagName === "TEXTAREA"
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
-      const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      if (nativeSetter) nativeSetter.call(el, text);
-      else el.value = text;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { ok: true, method: "inserted" };
+      return insertIntoNativeInput(el);
     }
 
-    if (document.activeElement !== el) {
+    if (!isEditorFocusedAndConnected(el)) {
       el.focus();
       await waitFrames(35);
       el = resolveLiveBox();
       if (!el) return { ok: false, method: "closed" };
-      if (document.activeElement !== el) {
+      // A collapsed contenteditable may remount into a native <textarea>/<input> on focus()
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        return insertIntoNativeInput(el);
+      }
+      if (!isEditorFocusedAndConnected(el)) {
         el.focus();
         await waitFrames(16);
+        // The modal may have closed during the retry wait — never report clipboard "success" for a dead box
+        el = resolveLiveBox();
+        if (!el) return { ok: false, method: "closed" };
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          return insertIntoNativeInput(el);
+        }
       }
-      if (document.activeElement !== el) {
+      if (!isEditorFocusedAndConnected(el)) {
         console.error("[X AI Reply] Could not focus reply editor.");
         const copied = await copyToClipboardFallback(text);
-        return copied ? { ok: true, method: "clipboard" } : { ok: false, method: "focus_failed" };
+        return copied ? { ok: true, method: "clipboard", box: el } : { ok: false, method: "focus_failed" };
       }
     }
 
@@ -3641,107 +5896,125 @@ async function insertTextProperly(el, text, fallbackScope) {
       await clearEditorContent(el);
       el = resolveLiveBox();
       if (!el) return { ok: false, method: "closed" };
-      if (document.activeElement !== el) {
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        return insertIntoNativeInput(el);
+      }
+      if (!isEditorFocusedAndConnected(el)) {
         el.focus();
         await waitFrames(16);
+        el = resolveLiveBox();
+        if (!el) return { ok: false, method: "closed" };
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          return insertIntoNativeInput(el);
+        }
       }
       // If text is still present, keep it fully selected so insertion replaces it
       if (getEditorText(el).length > 0) {
         selectAllInEditor(el);
         await waitFrames(20);
-      }
-    }
-
-    // Step 2: Insert via ClipboardEvent paste (preserves Draft.js & Lexical internal state)
-    let handledByPaste = false;
-    try {
-      const prevented = dispatchPasteText(el, text);
-      await waitFrames(28);
-      let afterPaste = getEditorText(el);
-      if (!editorHasExpectedText(afterPaste, expectedClean) && prevented) {
-        // Give async Draft.js/Lexical paste handlers a moment before falling back
-        await waitFrames(65);
-        afterPaste = getEditorText(el);
-      }
-      if (editorHasExpectedText(afterPaste, expectedClean)) {
-        handledByPaste = true;
-      }
-    } catch (e) {
-      console.warn("[X AI Reply] ClipboardEvent paste failed, trying fallback:", e);
-    }
-
-    if (!handledByPaste) {
-      // Ensure any leftover text stays selected before fallback insertion
-      if (getEditorText(el).length > 0) {
-        selectAllInEditor(el);
-        await waitFrames(16);
-      }
-
-      // Try InputEvent-based insertion first (modern editors including Lexical)
-      let insertedViaInput = false;
-      try {
-        const inputEvent = new InputEvent("beforeinput", {
-          inputType: "insertText",
-          data: text,
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-        });
-        el.dispatchEvent(inputEvent);
-        await waitFrames(24);
-        if (editorHasExpectedText(getEditorText(el), expectedClean)) {
-          insertedViaInput = true;
+        el = resolveLiveBox();
+        if (!el) return { ok: false, method: "closed" };
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          return insertIntoNativeInput(el);
         }
-      } catch (e) {}
-
-      if (!insertedViaInput) {
-        try {
-          document.execCommand("insertText", false, text);
-        } catch (e) {}
+        // Re-focus if React remounted the editor during waitFrames(20) after selectAllInEditor
+        if (!isEditorFocusedAndConnected(el)) {
+          el.focus();
+          await waitFrames(16);
+          el = resolveLiveBox();
+          if (!el) return { ok: false, method: "closed" };
+          if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+            return insertIntoNativeInput(el);
+          }
+        }
       }
+    }
+
+    // Step 2: Run full paste -> beforeinput -> execCommand insertion pipeline
+    const boxBeforePipeline = el;
+    await tryInsertTextPipeline(el, text, expectedClean);
+
+    // If React remounted the editor mid-pipeline (e.g. during paste), focus the recovered live box and retry once
+    if (!boxBeforePipeline.isConnected) {
+      el = resolveLiveBox();
+      if (!el) return { ok: false, method: "closed" };
+      if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        return insertIntoNativeInput(el);
+      }
+      if (!isEditorFocusedAndConnected(el)) {
+        el.focus();
+        await waitFrames(16);
+        el = resolveLiveBox();
+        if (!el) return { ok: false, method: "closed" };
+        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+          return insertIntoNativeInput(el);
+        }
+      }
+      await tryInsertTextPipeline(el, text, expectedClean);
     }
 
     // Step 3: Anti-double & safe final verification (never mutate Draft.js/Lexical textContent directly)
     await waitFrames(28);
     el = resolveLiveBox();
     if (!el) return { ok: false, method: "closed" };
+    if (
+      (el.tagName === "TEXTAREA" || el.tagName === "INPUT") &&
+      !editorHasExpectedText(getEditorText(el), expectedClean)
+    ) {
+      return insertIntoNativeInput(el);
+    }
 
     const finalText = getEditorText(el);
-    const normFinal = normalizeForCompare(finalText);
     const normExpected = normalizeForCompare(expectedClean);
-    const hasConcatenatedOldText =
-      normFinal.length > normExpected.length + 2 && normFinal.includes(normExpected);
+    const hasConcatenatedOldText = isConcatenatedEditorText(finalText, expectedClean);
 
     if (hasConcatenatedOldText) {
       // Old text survived and new text got appended — atomically replace full selection
       selectAllInEditor(el);
       await waitFrames(24);
+      el = resolveLiveBox();
+      if (!el) return { ok: false, method: "closed" };
       let replaced = false;
-      try {
-        document.execCommand("insertText", false, text);
-        await waitFrames(24);
-        if (normalizeForCompare(getEditorText(el)) === normExpected) replaced = true;
-      } catch (e) {}
+      if (isEditorFocusedAndConnected(el)) {
+        try {
+          document.execCommand("insertText", false, text);
+          await waitFrames(24);
+          el = resolveLiveBox();
+          if (!el) return { ok: false, method: "closed" };
+          if (normalizeForCompare(getEditorText(el)) === normExpected) replaced = true;
+        } catch (e) {}
+      }
 
       if (!replaced) {
         await clearEditorContent(el);
+        el = resolveLiveBox();
+        if (!el) return { ok: false, method: "closed" };
         if (getEditorText(el).length === 0) {
-          try {
-            dispatchPasteText(el, text);
-            await waitFrames(24);
-          } catch (e) {}
+          if (!isEditorFocusedAndConnected(el)) {
+            el.focus();
+            await waitFrames(16);
+            el = resolveLiveBox();
+            if (!el) return { ok: false, method: "closed" };
+          }
+          // Reuse full paste -> beforeinput -> execCommand pipeline so paste-unsupported editors recover cleanly
+          await tryInsertTextPipeline(el, text, expectedClean);
         }
       }
     }
 
+    el = resolveLiveBox();
+    if (!el) return { ok: false, method: "closed" };
     const verifiedText = getEditorText(el);
-    if (!editorHasExpectedText(verifiedText, expectedClean)) {
+    if (
+      isConcatenatedEditorText(verifiedText, expectedClean) ||
+      !editorHasExpectedText(verifiedText, expectedClean)
+    ) {
       // Do NOT set el.textContent directly (breaks Draft.js/Lexical EditorState); copy to clipboard instead
       const copied = await copyToClipboardFallback(text);
-      return copied ? { ok: true, method: "clipboard" } : { ok: false, method: "insert_failed" };
+      return copied ? { ok: true, method: "clipboard", box: el } : { ok: false, method: "insert_failed" };
     }
 
-    return { ok: true, method: "inserted" };
+    return { ok: true, method: "inserted", box: el };
   } finally {
     reconnectObserverTimer = setTimeout(() => {
       reconnectObserverTimer = null;
@@ -3749,6 +6022,9 @@ async function insertTextProperly(el, text, fallbackScope) {
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
       }
+      // Catch up on any composer growth or modal close missed during the 450ms observer pause
+      insertButtonIntoReplyBoxes({ allowPlaceholderWalk: false });
+      repositionMountedGroups();
     }, 450);
   }
 }
@@ -3759,16 +6035,41 @@ async function insertTextProperly(el, text, fallbackScope) {
 function findTargetButtonForShortcut() {
   const activeEl = document.activeElement;
   if (activeEl && activeEl.nodeType === Node.ELEMENT_NODE) {
-    const focusedEditor = activeEl.closest?.(COMPOSER_SELECTOR);
-    if (focusedEditor && isComposerBox(focusedEditor)) {
-      const btn = boxButtonMap.get(focusedEditor);
-      if (btn && btn.isConnected) return btn;
+    // 1. Direct match against mapped box or composer ancestor (covers <textarea>, tweetTextarea wrappers, & placeholder editors)
+    const directBtn = boxButtonMap.get(activeEl);
+    if (directBtn && directBtn.isConnected) return directBtn;
+
+    const focusedEditor = activeEl.closest?.(
+      `${COMPOSER_SELECTOR}, [data-testid^="tweetTextarea"] [contenteditable], [data-testid*="tweetTextarea"] [contenteditable], textarea`
+    );
+    if (focusedEditor) {
+      const mapped = boxButtonMap.get(focusedEditor);
+      if (mapped && mapped.isConnected) return mapped;
     }
-    // Never hijack Alt+R when user is typing inside Search, DM, or any non-composer input
+
+    // 2. Match against live/remounted mountedGroups (handles React editor remounts & placeholder-discovered editors)
+    for (const group of mountedGroups) {
+      if (!group.isConnected) continue;
+      const liveBox = resolveLiveComposerForGroup(group);
+      if (liveBox && (liveBox === activeEl || liveBox.contains?.(activeEl))) {
+        const btn = group.querySelector(".x-ai-reply-button");
+        if (btn && btn.isConnected) return btn;
+      }
+    }
+
+    // 2b. If keyboard focus is on our own AI Reply button or quick-angle pill, trigger that group's button
+    const ownGroup = activeEl.closest?.(".x-ai-reply-group");
+    if (ownGroup && ownGroup.isConnected) {
+      const ownBtn = ownGroup.querySelector(".x-ai-reply-button");
+      if (ownBtn && ownBtn.isConnected) return ownBtn;
+    }
+
+    // 3. Never hijack Alt+R when user is typing inside Search, DM, Grok, or any non-composer input
     if (
       activeEl.matches?.("input, textarea, select") ||
       activeEl.isContentEditable ||
-      isDmOrNonReplySurface(activeEl)
+      isDmOrNonReplySurface(activeEl) ||
+      isGrokSurface(activeEl)
     ) {
       return null;
     }
@@ -3887,11 +6188,14 @@ function bootComposerWatcher() {
   if (!document.body) return;
   observer.observe(document.body, { childList: true, subtree: true });
   insertButtonIntoReplyBoxes();
+  document.addEventListener("pointerdown", captureSourceTweetOnReplyClick, { capture: true, passive: true });
+  document.addEventListener("click", captureSourceTweetOnReplyClick, { capture: true, passive: true });
+  document.addEventListener("keydown", handleGlobalShortcutSnapshotReset, { capture: true, passive: true });
   window.addEventListener("scroll", scheduleReposition, { capture: true, passive: true });
   window.addEventListener("resize", scheduleReposition, { passive: true });
   setInterval(() => {
     if (!isInsertingText) {
-      insertButtonIntoReplyBoxes();
+      insertButtonIntoReplyBoxes({ allowPlaceholderWalk: domDirtySinceLastScan });
       repositionMountedGroups();
     }
   }, 1500);

@@ -594,6 +594,9 @@
     .switch input:checked + .slider::before {
       transform: translateX(18px);
     }
+    .switch input:focus-visible + .slider {
+      box-shadow: var(--focus-ring);
+    }
 
     /* ── Buttons ───────────────────────────────────────────── */
     .btn {
@@ -776,7 +779,7 @@
         <div>
           <div class="brand-title-row">
             <h1>X AI Reply</h1>
-            <span class="version-tag">v5.4.1</span>
+            <span class="version-tag">v5.4.2</span>
           </div>
           <p class="brand-sub">Multilingual, Vision, Quick Angles &amp; Multi-Profile AI Reply Engine.</p>
         </div>
@@ -828,7 +831,7 @@
         </div>
         <div class="input-wrap">
           <input type="password" id="apiKey" placeholder="xxx" spellcheck="false" autocomplete="off">
-          <button type="button" id="toggleKey" class="icon-btn" title="Show / hide API Key" aria-label="Show API Key">
+          <button type="button" id="toggleKey" class="icon-btn" title="Show / hide API Key" aria-label="Show API Key" aria-pressed="false">
             <svg id="eyeOpenIcon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
               <path d="M2.1 10C3.7 6.3 6.6 4.2 10 4.2C13.4 4.2 16.3 6.3 17.9 10C16.3 13.7 13.4 15.8 10 15.8C6.6 15.8 3.7 13.7 2.1 10Z" stroke-linecap="round" stroke-linejoin="round"/>
               <circle cx="10" cy="10" r="2.6"/>
