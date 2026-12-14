@@ -4992,6 +4992,23 @@ const CONTENT_ANY_HEADER_RE =
 const CONTENT_REPLY_HEADER_RE =
   /^\s*(?:>\s*|#{1,4}\s*)?[*_`"'“‘]{0,3}(?:(?:[-*•]|\d+[.)])\s*)?[*_`"'“‘]{0,3}(?:REPLY|BALASAN|返信|回复|回覆|답글)[*_`"'”’]{0,3}\s*[:：](?:[*_`"'”’]{1,3}(?=\s|$))?\s*(.*)$/i;
 
+const TICKER_CODE_VAR_EXCLUDE = new Set([
+  "path", "home", "user", "pwd", "shell", "term", "lang", "editor", "gopath", "goroot", "node_env",
+  "this", "var", "env", "data", "args", "null", "true", "false", "name", "value", "item", "key",
+  "val", "err", "res", "req", "ctx", "ref", "scope", "state", "props", "el", "root", "id", "count",
+  "index", "self", "parent", "stdout", "stderr",
+]);
+
+function normalizeReplyTickersUppercase(text) {
+  const s = String(text || "");
+  if (!s || !s.includes("$")) return s;
+  return s.replace(/(?<![A-Za-z0-9_])(\$[A-Za-z][A-Za-z0-9]{1,9})(?![A-Za-z0-9_])/g, (tok) => {
+    if (tok === tok.toUpperCase()) return tok;
+    if (TICKER_CODE_VAR_EXCLUDE.has(tok.slice(1).toLowerCase())) return tok;
+    return tok.toUpperCase();
+  });
+}
+
 function cleanModelReply(rawText) {
   let cleaned = extractMessageContentString(rawText);
   let prevThink = "";
@@ -5074,7 +5091,7 @@ function cleanModelReply(rawText) {
     cg += 1;
   }
 
-  return dedupeRepeatedText(cleaned);
+  return normalizeReplyTickersUppercase(dedupeRepeatedText(cleaned));
 }
 
 function computeCharBigramDice(a, b) {

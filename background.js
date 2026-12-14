@@ -794,15 +794,57 @@ function sanitizeStylePromptForLang(systemPrompt, lang) {
 // ═══════════════════════════════════════════════════════════════
 // Context, Quick Angle, & Entity Builders
 // ═══════════════════════════════════════════════════════════════
+// Shell/environment variables (ignored even in ALL CAPS) and common lowercase PHP/JS/shell vars (ignored when lowercase)
+const SHELL_UPPER_VARS = new Set([
+  "path", "home", "user", "pwd", "shell", "term", "lang", "editor", "gopath", "goroot", "node_env",
+]);
+const CODE_LOWER_VARS = new Set([
+  "this", "var", "env", "data", "args", "null", "true", "false", "name", "value", "item", "key",
+  "val", "err", "res", "req", "ctx", "ref", "scope", "state", "props", "el", "root", "id", "count",
+  "index", "self", "parent", "stdout", "stderr",
+]);
+
+function isLikelyCodeVariable(rawToken) {
+  const name = String(rawToken || "").replace(/^\$/, "");
+  const low = name.toLowerCase();
+  if (SHELL_UPPER_VARS.has(low)) return true;
+  if (name !== name.toUpperCase() && CODE_LOWER_VARS.has(low)) return true;
+  return false;
+}
+
+function normalizeReplyTickersUppercase(text, postTickers = []) {
+  const s = String(text || "");
+  if (!s || !s.includes("$")) return s;
+  const postSet = new Set(
+    (Array.isArray(postTickers) ? postTickers : [])
+      .map((t) => String(t || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  return s.replace(/(?<![A-Za-z0-9_])(\$[A-Za-z][A-Za-z0-9]{1,9})(?![A-Za-z0-9_])/g, (tok) => {
+    const low = tok.toLowerCase();
+    if (postSet.has(low)) return tok.toUpperCase();
+    if (tok === tok.toUpperCase()) return tok;
+    const name = low.slice(1);
+    if (SHELL_UPPER_VARS.has(name) || CODE_LOWER_VARS.has(name)) return tok;
+    return tok.toUpperCase();
+  });
+}
+
 function detectTickersAndProjects(text) {
   const cleaned = String(text || "").replace(/https?:\/\/\S+/gi, " ");
   const tickers = [];
+  const seenTickers = new Set();
   const mentions = [];
 
-  const tickerRe = /(?:^|[^A-Za-z0-9_])(\$[A-Za-z][A-Za-z0-9]{1,9})\b/g;
+  const tickerRe = /(?<![A-Za-z0-9_])(\$[A-Za-z][A-Za-z0-9]{1,9})(?![A-Za-z0-9_])/g;
   let m;
   while ((m = tickerRe.exec(cleaned)) !== null) {
-    tickers.push(m[1]);
+    if (isLikelyCodeVariable(m[1])) continue;
+    const upper = m[1].toUpperCase();
+    if (!seenTickers.has(upper)) {
+      seenTickers.add(upper);
+      tickers.push(upper);
+    }
   }
 
   const mentionRe = /(?:^|[^A-Za-z0-9_.])(@[A-Za-z0-9_]{1,15})\b/g;
@@ -811,7 +853,7 @@ function detectTickersAndProjects(text) {
   }
 
   return {
-    tickers: [...new Set(tickers)],
+    tickers,
     mentions: [...new Set(mentions)],
   };
 }
@@ -837,13 +879,13 @@ function upgradeLegacyStylePrompt(prompt) {
 function buildAngleDirective(angle) {
   switch (String(angle || "auto").toLowerCase()) {
     case "agree":
-      return "VIBE FOR THIS REPLY — CASUAL CO-SIGN: Back up the author's point naturally like a friend nodding along on X, using native everyday phrasing in the target language. Zero corporate praise or stiff agreement clichés.";
+      return "ANGLE — CO-SIGN: Back up the post's core point with a quick, natural reaction like someone nodding along on X. Skip cheerleading or PR praise.";
     case "ask":
-      return "VIBE FOR THIS REPLY — CASUAL QUESTION: Ask 1 quick, genuinely curious question about a specific detail in the post, phrased the way native speakers actually ask on X. A '?' at the end is totally fine.";
+      return "ANGLE — QUESTION: Ask 1 sharp, genuinely curious follow-up question about a concrete detail in the post. '?' at the end is natural.";
     case "counter":
-      return "VIBE FOR THIS REPLY — CHILL SKEPTICISM: Push back lightly or point out one real-world catch/risk in a relaxed, conversational way in the target language. NEVER use stiff essay contrast templates like 'X sounds nice, but Y matters most'.";
+      return "ANGLE — PUSHBACK: Raise one real-world catch, tradeoff, or dry skepticism conversationally — never a stiff essay contrast ('X is nice, but Y matters most').";
     case "witty":
-      return "VIBE FOR THIS REPLY — EFFORTLESS WIT: Drop a quick, relatable joke, dry quip, or light playful roast directly about the situation in the post. Keep it punchy, native, and unforced.";
+      return "ANGLE — WIT: Drop a dry quip, clever meme phrasing, or light playful jab tied directly to the post. Keep it punchy and unforced.";
     default:
       return "";
   }
@@ -1057,21 +1099,25 @@ function detectSocialRegister(post, lang, mood) {
 }
 
 function computeDynamicTemperature({ angle, mood, hasMetrics, isRegenerate, hasUserSeed }) {
-  let temp = 0.65;
+  let temp = 0.72;
   const a = String(angle || "auto").toLowerCase();
   if (mood === "sensitive") {
     temp = 0.45;
   } else if (hasUserSeed) {
-    temp = 0.56;
-  } else if (a === "ask" || hasMetrics) {
+    temp = 0.6;
+  } else if (a === "ask") {
     temp = 0.55;
   } else if (a === "witty" || mood === "meme") {
     temp = 0.78;
+  } else if (a === "counter") {
+    temp = 0.75;
   } else if (mood === "greeting") {
-    temp = 0.72;
+    temp = 0.74;
+  } else if (hasMetrics) {
+    temp = 0.66;
   }
   if (isRegenerate) {
-    temp = Math.min(mood === "sensitive" ? 0.58 : 0.86, temp + 0.12);
+    temp = Math.min(mood === "sensitive" ? 0.58 : 0.88, temp + 0.12);
   }
   return Number(temp.toFixed(2));
 }
@@ -1202,7 +1248,7 @@ function analyzePostIntent(post, angle = "auto", visionAttached = false, mood = 
 
   if (isMarketAction && mood !== "sensitive" && mood !== "greeting") {
     cues.push(
-      "REACTION CUE — MARKET / PRICE ACTION: The author is talking about a specific market move, candle, dip entry, bear squeeze, or price target (e.g. '2 digits', 'the dip', 'bears', breakout). Tie your reply EXPLICITLY to that specific move, dip entry, or target — NEVER output vague subjectless filler like 'where the good stuff starts' or 'just the beginning'."
+      "REACTION CUE — MARKET / PRICE ACTION: React directly to the specific move, dip entry, bear squeeze, or price target in the post — skip generic hype or empty subtweets."
     );
   }
 
@@ -1218,7 +1264,7 @@ function analyzePostIntent(post, angle = "auto", visionAttached = false, mood = 
     );
   if (isShipOrCollab && !explicitAngle && !options.userSeed && mood !== "sensitive") {
     cues.push(
-      "REACTION CUE — LAUNCH/NEWS: React casually to the exact update announced in the post — skip generic PR praise and never invent unmentioned roadmap details."
+      "REACTION CUE — LAUNCH/NEWS: Give a sharp human reaction to what this update actually changes — NEVER write a PR headline summary ('X is actively shaping the future of...') or tack a bare $TICKER onto the end."
     );
   }
 
@@ -1242,31 +1288,34 @@ function analyzePostIntent(post, angle = "auto", visionAttached = false, mood = 
 
   if (p.topReplies) {
     cues.push(
-      "COMMUNITY VIBE — TOP REPLIES: Use top replies ONLY to understand hidden context/sarcasm and avoid repeating what other commenters already said. NEVER reply to a commenter instead of MAIN POST."
+      "COMMUNITY VIBE — TOP REPLIES: Use top replies ONLY to pick up hidden context, sarcasm, or native X conciseness and avoid repeating another commenter. NEVER reply to a commenter instead of MAIN POST or imitate shill-bot replies."
     );
   }
 
   if (cues.length === 0) {
     cues.push(
-      "REACTION CUE — CONTEXT-LOCKED: Match the post's actual mood and react directly to one concrete detail actually in the post."
+      "REACTION CUE — CONTEXT-LOCKED: Match the post's mood and react directly to one concrete angle actually in the post."
     );
   }
 
   return { intentBlock: cues.join("\n"), hasMetrics };
 }
 
-function buildEntityAnchor(post, detected) {
+function buildEntityAnchor(post, detected, mood = "neutral") {
   const p = post || {};
   const cleanAuthorHandle = String(p.handle || "").replace(/^@/, "").trim();
   const cleanAuthorName = String(p.name || "").trim();
 
-  const mentionNames = detected.mentions
+  const tickers = (Array.isArray(detected?.tickers) ? detected.tickers : []).map((t) =>
+    String(t || "").toUpperCase()
+  );
+  const mentionNames = (Array.isArray(detected?.mentions) ? detected.mentions : [])
     .map((h) => h.replace(/^@/, ""))
     .filter((h) => h.toLowerCase() !== cleanAuthorHandle.toLowerCase());
 
   const hints = [];
-  if (detected.tickers.length > 0) {
-    hints.push(`tickers: ${detected.tickers.join(", ")}`);
+  if (tickers.length > 0) {
+    hints.push(`tickers: ${tickers.join(", ")}`);
   }
   if (mentionNames.length > 0) {
     hints.push(`mentioned: ${mentionNames.join(", ")}`);
@@ -1277,17 +1326,27 @@ function buildEntityAnchor(post, detected) {
     );
   }
 
-  if (detected.tickers.length > 0 || mentionNames.length > 0) {
+  if (tickers.length > 0 && mood !== "sensitive" && mood !== "greeting") {
+    const primaryTickers = tickers.slice(0, 2).join(" / ");
+    const lowerSample = tickers[0].toLowerCase();
     return [
       `TOPIC ANCHOR (${hints.join(" | ")}):`,
-      "- Explicitly connect your reply to this post's actual subject, ticker, or specific claim/detail (price target, dip, candle, metric, feature, or news) so a reader immediately knows WHICH tweet you are replying to.",
-      "- Using 1–2 natural topic words or the ticker from the post is GOOD and expected for context — just add your own human reaction instead of copying a whole sentence. Avoid raw '@handle' tags.",
+      `- TICKER PRIORITY: This post explicitly features ${primaryTickers} — prioritize weaving ${primaryTickers} naturally inside your reply sentence (as subject or mid-sentence) in ALL CAPS (e.g. ${tickers[0]}, NEVER lowercase like ${lowerSample}).`,
+      `- Keep it natural and conversational — NEVER slap a bare '${tickers[0]}' onto the end after punctuation like a shill bot, and skip raw '@handle' tags.`,
+    ].join("\n");
+  }
+
+  if (tickers.length > 0 || mentionNames.length > 0) {
+    return [
+      `TOPIC ANCHOR (${hints.join(" | ")}):`,
+      "- Ground your reply in the post's real subject (ticker, actor, claim, metric, or chart move) so it clearly belongs under THIS tweet.",
+      "- Always write any ticker in ALL CAPS (e.g. $BTC, NEVER lowercase like $btc), weave it naturally into the sentence instead of tacking it onto the end, and skip raw '@handle' tags.",
     ].join("\n");
   }
 
   return [
     `TOPIC ANCHOR${hints.length ? ` (${hints.join(" | ")})` : ""}:`,
-    "- Explicitly reference at least ONE concrete detail, noun, or claim from this post so your reply could NEVER be mistaken for a generic comment pasted on a random tweet.",
+    "- React to ONE specific claim, noun, or moment in the post so it unmistakably fits this exact tweet.",
   ].join("\n");
 }
 
@@ -1381,32 +1440,36 @@ function formatPostBlock(post, attachedImageCount = 0) {
 
 const BUILTIN_PRESET_LOCALIZED = {
   casual: {
-    ja: "スマホでXを流し見しながら友達に返すみたいな超ゆるい一言。解説っぽくしない、絵文字なし",
-    id: "super santai kayak bales temen di timeline X dari HP, singkat mengalir, jangan kaku kayak artikel atau AI, tanpa emoji",
-    "zh-CN": "像刷X随手回朋友一样自然随性，短句口语有活人感，不装深刻不写点评腔，不要表情",
-    "zh-TW": "像滑X隨手回朋友一樣自然隨性，短句口語有活人感，不裝深刻不寫評論腔，不要表情",
-    ko: "폰으로 트위터 보다가 편하게 툭 던지는 짧은 한마디, 해설가 말투 금지, 이모지 없음",
+    en: "Chill, effortless timeline reply like texting a friend — brief direct gut reaction (4–11 words), natural X casing, zero PR polish or analyst framing",
+    ja: "スマホでXを流し見しながら友達に返すみたいな自然な一言（8〜24字）。広報ボットや解説口調は禁止",
+    id: "super santai kayak bales temen di timeline X dari HP — satu reaksi spontan pendek (4–11 kata) yang langsung nyambung ke isi post, jangan kaku kayak artikel atau bot PR",
+    "zh-CN": "像刷X随手回朋友一样自然随性，短句口语有活人感（6–22字），绝不写公关通稿或点评腔",
+    "zh-TW": "像滑X隨手回朋友一樣自然隨性，短句口語有活人感（6–22字），絕不寫公關通稿或評論腔",
+    ko: "폰으로 트위터 보다가 편하게 툭 던지는 짧은 한마디(6–24자), 홍보 봇이나 해설가 말투 금지",
   },
   witty: {
-    ja: "クスッと笑える軽めのボケや皮肉、狙いすぎない自然なXノリ、絵文字なし",
-    id: "nyelekit tipis atau lucu santai yang natural, nggak maksa receh, huruf kecil semua, tanpa emoji",
-    "zh-CN": "带点轻松调侃或冷幽默，自然抖机灵不硬尬，不要表情",
-    "zh-TW": "帶點輕鬆調侃或冷幽默，自然抖機靈不硬尬，不要表情",
-    ko: "힘 안 주고 툭 던지는 가벼운 드립이나 재치 있는 한마디, 억지 유머 금지, 이모지 없음",
+    en: "Dry, effortless X humor — quick playful quip, meme phrasing, or light roast tied directly to the post (4–11 words). Never cheesy or try-hard",
+    ja: "クスッと笑える軽めのボケや皮肉、狙いすぎない自然なXノリの短文",
+    id: "celetukan lucu kering atau sarkas tipis yang pas ke inti post (4–11 kata), santai kayak warga X asli, nggak maksa receh",
+    "zh-CN": "带点轻松调侃或冷幽默的短句，紧扣原帖自然抖机灵，不硬尬",
+    "zh-TW": "帶點輕鬆調侃或冷幽默的短句，緊扣原貼文自然抖機靈，不硬尬",
+    ko: "힘 안 주고 툭 던지는 가벼운 드립이나 재치 있는 짧은 한마디, 억지 유머 금지",
   },
   ct: {
-    ja: "クリプト民・トレーダーのリアルなX口調。チャートやネタへの素の反応、アナリスト気取り禁止、絵文字なし",
-    id: "vibe anak CT / trader beneran yang santai dan ceplas-ceplos, reaksi spontan soal market/narasi, jangan kayak laporan riset, tanpa emoji",
-    "zh-CN": "真实币圈/CT老哥的随口吐槽或直觉反应，接地气不端着，绝不写研报腔，不要表情",
-    "zh-TW": "真實幣圈/CT老哥的隨口吐槽或直覺反應，接地氣不端著，絕不寫研報腔，不要表情",
-    ko: "찐 코인/CT 유저의 솔직하고 편한 한마디, 리포트 말투 금지, 이모지 없음",
+    en: "Native CT / trader voice — sharp 4–10 word gut reaction or dry CT phrasing tied strictly to the post's catalyst, regulation, or chart. ZERO shill slogans, PR praise, or trailing bare $TICKER spam",
+    ja: "クリプト民・トレーダーのリアルなX口調。ニュースやチャートへの素の短い反応、宣伝ボットやアナリスト気取り禁止",
+    id: "vibe anak CT / trader beneran — reaksi spontan 4–10 kata soal narasi, regulasi, atau chart di post. DILARANG gaya shill bot atau nempelin $TICKER kosong di ujung kalimat",
+    "zh-CN": "真实币圈/CT老哥的随口直觉反应（6–20字），紧扣消息或盘面，绝不写喊单通稿或研报腔",
+    "zh-TW": "真實幣圈/CT老哥的隨口直覺反應（6–20字），緊扣消息或盤面，絕不寫喊單通稿或研報腔",
+    ko: "찐 코인/CT 유저의 솔직하고 짧은 한마디, 홍보성 문구나 리포트 말투 절대 금지",
   },
   curious: {
-    ja: "素朴に気になったことを軽く聞くか、率直な感想を一言だけ。説教っぽくしない、絵文字なし",
-    id: "beneran penasaran atau ngasih reaksi jujur yang santai kayak ngobrol biasa, jangan menggurui atau kaku, tanpa emoji",
-    "zh-CN": "真的好奇随口问一句，或者说个大实话反应，别说教也别端着，不要表情",
-    "zh-TW": "真的好奇隨口問一句，或者說個大實話反應，別說教也別端著，不要表情",
-    ko: "진짜 궁금해서 가볍게 물어보거나 솔직한 반응 한마디, 훈수/설교 금지, 이모지 없음",
+    en: "Genuinely curious X user — ask one sharp, direct follow-up question or flag one concrete angle from the post (5–12 words), relaxed and never preachy",
+    ja: "素朴に気になった具体的な1点を軽く聞くか、率直な感想を一言だけ。説教っぽくしない",
+    id: "beneran penasaran — lempar satu pertanyaan langsung yang tajem soal detail spesifik di post (5–11 kata), santai kayak ngobrol biasa",
+    "zh-CN": "真的好奇就针对原帖具体细节随口问一句，或给个大实话反应，别说教也别端着",
+    "zh-TW": "真的好奇就針對原貼文具體細節隨口問一句，或給個大實話反應，別說教也別端著",
+    ko: "진짜 궁금한 구체적 포인트 하나만 가볍게 묻거나 솔직한 반응 한마디, 훈수·설교 금지",
   },
 };
 
@@ -1425,167 +1488,208 @@ function resolveLocalizedPersona(upgradedStyle, lang) {
   if (presetKey && BUILTIN_PRESET_LOCALIZED[presetKey]?.[lang.code]) {
     return BUILTIN_PRESET_LOCALIZED[presetKey][lang.code];
   }
+  if (presetKey && BUILTIN_PRESET_LOCALIZED[presetKey]?.en) {
+    return BUILTIN_PRESET_LOCALIZED[presetKey].en;
+  }
   return sanitizeStylePromptForLang(upgradedStyle, lang);
 }
 
-function buildLanguageAndFormatDirectives(lang, register = "casual", mood = "neutral") {
+function buildLanguageAndFormatDirectives(lang, register = "casual", mood = "neutral", tickers = []) {
+  const upperTickers = (Array.isArray(tickers) ? tickers : [])
+    .map((t) => String(t || "").toUpperCase())
+    .filter(Boolean);
+  const hasTickerPriority = upperTickers.length > 0 && mood !== "sensitive" && mood !== "greeting";
+  const tickerList = upperTickers.slice(0, 2).join(" / ");
+  const tickerLowerSample = hasTickerPriority ? upperTickers[0].toLowerCase() : "";
+
   const punctHintZh =
-    "不要句号「。」、不要感叹号「！」、不要引号、不要emoji、不要标签（发问可以用「？」）。";
+    "不要句号「。」、不要感叹号「！」、不要引号、不要堆砌emoji、不要标签（发问可以用「？」；代币符号如 $BTC 必须全大写）。";
   const punctHintJa =
-    "句点「。」なし、感嘆符「！」なし、カギ括弧なし、絵文字なし、ハッシュタグなし（質問の「？」はOK）。";
+    "句点「。」なし、感嘆符「！」なし、カギ括弧なし、絵文字の乱用なし、ハッシュタグなし（質問の「？」はOK、$BTC等のティッカーは必ず大文字）。";
   const punctHintLatin =
     mood === "sensitive"
       ? "Natural calm casing. No exclamation mark, no quotes, no emojis, no hashtags."
-      : "All lowercase. No ending period, no exclamation mark, no quotes, no emojis, no hashtags ('?' is fine if asking).";
+      : "Natural X casing (casual lowercase or normal sentence case; ALWAYS keep acronyms and cashtags/tickers in ALL CAPS like SEC, DeFi, $BTC — NEVER lowercase like $btc). No ending period, no exclamation spam, no quotes, no hashtags, no hype emojis ('?' is fine if asking).";
 
   const structuredInstruction =
     mood === "greeting"
       ? "Output ONLY the short greeting reply."
       : [
           "Output EXACTLY 3 lines:",
-          "INTENT: <what the author is saying & their exact mood in <=10 words>",
-          "HOOK: <1–2 exact concrete terms/details from THIS post you will react to (e.g. '2 digits target + buying the dip', '$524M in 24h', or a specific chart/post detail)>",
-          "REPLY: <ONLY your final natural reply in the target language — MUST explicitly connect to HOOK and pass the Blind-Paste Test>",
+          "INTENT: <post's core point & mood in <=10 words>",
+          "HOOK: <1–2 exact concrete terms/actors/details from THIS post to react to (e.g. 'SEC + onchain stocks', '$524M in 24h', 'dip before 2 digits')>",
+          "REPLY: <ONLY your final natural X reply in the target language — punchy, tied cleanly to HOOK, never a PR summary or vague filler>",
         ].join("\n");
+
+  const withTickerCue = (baseReminder, cue) =>
+    hasTickerPriority ? `${baseReminder}\n${cue}\n${structuredInstruction}` : `${baseReminder}\n${structuredInstruction}`;
 
   if (lang.code === "zh-CN") {
     return {
       formatBlock: [
-        "必须严格遵守【简体中文】回复规则：",
-        "1. 100%简体中文，1句完整自然的真人反应（8–24字），必须点出原帖里的具体细节（如抄底、两位数、K线、具体数字或事件），绝不能写放到哪条推文都通用的空话，严禁英文整句。",
+        "【简体中文回复规则】",
+        "1. 100%地道简体中文，1句短小自然的真人反应（6–22字），扣住原帖具体事件、主体或数字，严禁英文整句。",
         `2. ${punctHintZh}`,
-        "3. 对比 — ❌空泛脱节：「好戏才刚开始」 / ❌AI腔：「听起来很棒，但关键看落地」 / ✅扣题真人：「这波回调敢加仓确实爽，冲回两位数空头真要麻了」",
+        "3. 对比 — ❌公关喊单：「某项目正积极推动链上金融监管未来 $XYZ」 / ❌万金油：「好戏才刚开始」 / ❌AI腔：「很不错，但关键看落地」 / ✅真人自然：「SEC这是慢慢被$XYZ洗脑了」 / 「链上美股真放行的话，DeFi直接起飞」",
       ].join("\n"),
-      userReminder: `先抓准原帖的具体细节再只用【简体中文】回一句紧扣上下文的真人短话（绝不写空泛万金油短语）。\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "抓准原帖具体细节，用【简体中文】写一句像真人随手发的短回复（不要公关通稿或空泛水评）。",
+        `优先把原帖代币符号（${tickerList}）用全大写自然融入回复句中（严禁写成小写的 ${tickerLowerSample}）。`
+      ),
     };
   }
 
   if (lang.code === "zh-TW") {
     return {
       formatBlock: [
-        "必須嚴格遵守【繁體中文】回覆規則：",
-        "1. 100%繁體中文，1句完整自然的真人反應（8–24字），必須扣住貼文裡的具體細節（如抄底、兩位數、K線或具體數字），絕不寫萬金油空話，嚴禁簡體字或英文整句。",
+        "【繁體中文回覆規則】",
+        "1. 100%地道繁體中文，1句短小自然的真人反應（6–22字），扣住原貼文具體事件、主體或數字，嚴禁簡體字或英文整句。",
         `2. ${punctHintZh}`,
-        "3. 對比 — ❌空泛脫節：「好戲才剛開始」 / ❌AI腔：「很值得關注，但關鍵看後續」 / ✅扣題真人：「這波回檔有接到的真的爽，拉回兩位數空軍大概全傻眼」",
+        "3. 對比 — ❌公關喊單：「某項目正積極推動鏈上金融監管未來 $XYZ」 / ❌罐頭空話：「好戲才剛開始」 / ❌AI腔：「很值得關注，但關鍵看落地」 / ✅真人自然：「SEC這是慢慢被$XYZ洗腦了吧」 / 「鏈上美股真的放行，DeFi直接受惠」",
       ].join("\n"),
-      userReminder: `先抓準貼文的具體細節再只用【繁體中文】回一句緊扣上下文的真人短話（絕不寫空泛套話）。\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "抓準貼文具體細節，用【繁體中文】寫一句像真人隨手發的短回覆（不要公關通稿或空泛套話）。",
+        `優先把原貼文代幣符號（${tickerList}）用全大寫自然融入回覆句中（嚴禁寫成小寫的 ${tickerLowerSample}）。`
+      ),
     };
   }
 
   if (lang.code === "ja") {
     const jaRegisterRule =
       register === "casual"
-        ? "口調：投稿がくだけた雰囲気なので、自然なタメ口・ゆるい独り言感でOK。"
+        ? "口調：くだけた投稿なので自然なタメ口・短めの独り言感でOK。"
         : register === "empathetic"
-          ? "口調：深刻・悲しい内容なので、落ち着いた丁寧な寄り添い口調にする（ネタ・軽いノリ禁止）。"
-          : "口調：公式・丁寧な投稿なので、硬すぎない「やわらかい口語〜軽い敬語（〜ですね / 〜かな / 〜すごいですね）」にする（馴れ馴れしすぎるタメ口は避ける）。";
+          ? "口調：深刻・悲しい内容なので落ち着いた丁寧な寄り添い口調のみ（ネタ禁止）。"
+          : "口調：公式・丁寧な投稿なので硬すぎないやわらかい口語〜軽い敬語（〜ですね / 〜かな）。";
     const jaGoodSample =
       register === "casual"
-        ? "あの押し目で拾えた人うまいな、2桁戻し普通にありそう"
-        : "この押し目でしっかり買えた人は強いですね、2桁復帰も見えてきそう";
+        ? "SECもじわじわ$XYZ寄りになってきてて草 / オンチェーン株が通ったらDeFi一気に追い風だな"
+        : "オンチェーン株に青信号が出たらDeFi全体にかなり追い風になりそうですね";
     return {
       formatBlock: [
-        "【日本語での返信ルール（絶対厳守）】",
-        "1. 100%自然な日本語のみ（英語禁止）。10〜30文字で、必ず投稿内の具体的な言葉・数字・内容（押し目、2桁、陽線、機能名など）に絡めた1文にする。どの投稿にも貼れる曖昧な一言（「ここからが本番」等）は絶対NG。",
+        "【日本語での返信ルール】",
+        "1. 100%自然な日本語のみ（英語の文は禁止）。8〜28文字で投稿の具体的な要点・主体・数字に絡めた短い一言にする。",
         `2. ${jaRegisterRule}`,
         `3. ${punctHintJa}`,
-        `4. 比較 — ❌文脈なし：「ここからが本番だね」 / ❌AI臭い：「今後の展開に注目です」 / ✅文脈一致：「${jaGoodSample}」`,
+        `4. 比較 — ❌広報ボット：「オンチェーン金融の規制未来を切り拓いています $XYZ」 / ❌空虚：「ここからが本番だね」 / ❌AI臭い：「今後の展開に注目です」 / ✅自然な人間：「${jaGoodSample}」`,
       ].join("\n"),
-      userReminder: `投稿の具体的なフックを掴んでから【日本語のみ】で文脈にピタッと合う自然な一言を書いて（英語禁止・曖昧な相槌禁止）。\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "投稿の具体的なフックを掴み、【日本語のみ】でXの人間らしい短い一言を書いて（広報要約・曖昧な相槌・英語文は禁止）。",
+        `投稿のティッカー（${tickerList}）を必ず大文字のまま文中に優先的に自然に織り込んで（小文字の ${tickerLowerSample} は禁止）。`
+      ),
     };
   }
 
   if (lang.code === "ko") {
     const koRegisterRule =
       register === "casual"
-        ? "말투: 원글이 반말/밈 분위기라 가벼운 반말 구어체 OK."
+        ? "말투: 원글이 반말/밈 분위기라 가볍고 짧은 반말 구어체 OK."
         : register === "empathetic"
           ? "말투: 무거운/안타까운 글이라 차분하고 진심 어린 해요체로만 짧게."
-          : "말투: 일반/공식 글이라 과하지 않고 편한 해요체(~네요 / ~같아요 / ~인가요)로 자연스럽게 (무례한 반말 금지).";
+          : "말투: 일반/공식 글이라 과하지 않고 편한 해요체(~네요 / ~같아요)로 자연스럽게.";
     const koGoodSample =
       register === "casual"
-        ? "저 눌림목에서 추매한 사람들 진짜 달달하겠네 두 자릿수 가보자"
-        : "이번 눌림목에서 잘 주우신 분들 부럽네요 조만간 두 자릿수도 노려볼 만할 듯해요";
+        ? "SEC도 슬슬 $XYZ에 스며드는 중이네 / 온체인 주식 열리면 디파이 제대로 수혜 볼 듯"
+        : "온체인 주식이 진짜 승인되면 디파이 쪽에 꽤 큰 호재가 될 것 같네요";
     return {
       formatBlock: [
-        "【한국어 답글 규칙 (필수)】",
-        "1. 100% 자연스러운 한국어 한 줄 (8–30자, 영어 금지). 원글의 구체적인 디테일(눌림목, 두 자릿수, 양봉, 수치 등)을 반드시 포함해 맥락이 딱 맞아야 함 ('이제 시작이네' 같은 모호한 아무말 절대 금지).",
+        "【한국어 답글 규칙】",
+        "1. 100% 자연스러운 한국어 한 줄(6–28자, 영어 문장 금지). 원글의 구체적 주체·이슈·수치에 바로 반응.",
         `2. ${koRegisterRule}`,
-        "3. 마침표/느낌표/따옴표/이모지/해시태그 금지 (질문이면 '?' 가능).",
-        `4. 비교 — ❌맥락없음: '이제 진짜 시작이네요' / ❌AI말투: '주목할 만한 소식이네요' / ✅맥락일치: '${koGoodSample}'`,
+        "3. 마침표/느낌표/따옴표/해시태그/과한 이모지 금지 (질문이면 '?' 가능, $BTC 등 티커는 반드시 대문자).",
+        `4. 비교 — ❌홍보 봇: '온체인 금융의 규제 미래를 적극 이끌고 있습니다 $XYZ' / ❌공허: '이제 진짜 시작이네요' / ✅자연스러운 사람: '${koGoodSample}'`,
       ].join("\n"),
-      userReminder: `원글의 구체적 포인트를 짚어서 반드시 【한국어만】으로 맥락에 딱 맞는 한 줄 답글을 써줘 (모호한 빈말 금지, 영어 금지).\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "원글의 구체적 포인트를 짚어 반드시 【한국어만】으로 사람 같은 짧은 한 줄 답글을 써줘 (홍보 요약·빈말·영어 금지).",
+        `원글 티커(${tickerList})는 반드시 대문자 그대로 문장 속에 자연스럽게 우선 포함해줘 (소문자 ${tickerLowerSample} 금지).`
+      ),
     };
   }
 
   if (lang.code === "id") {
     const idRegisterRule =
       register === "semi_casual"
-        ? "Gaya bahasa: post aslinya rapi/resmi, jadi balas pakai Bahasa Indonesia santai yang sopan dan netral (jangan pakai gw/lu yang terlalu sok akrab)."
+        ? "Gaya bahasa: post aslinya rapi/resmi, jadi balas pakai Bahasa Indonesia santai yang sopan dan langsung ke inti (tanpa gw/lu)."
         : register === "empathetic"
-          ? "Gaya bahasa: post bernuansa sedih/musibah, balas singkat, tulus, dan tenang (tanpa candaan/wkwk)."
-          : "Gaya bahasa: santai khas warga X di HP ('sih', 'aja', 'udah', 'gak', 'emang', 'kayaknya' secukupnya kalau pas).";
+          ? "Gaya bahasa: post duka/musibah, balas singkat, tulus, dan tenang (tanpa candaan/wkwk)."
+          : "Gaya bahasa: santai khas warga X Indonesia di HP ('sih', 'nih', 'aja', 'udah', 'gak', 'emang' secukupnya kalau pas).";
     const idGoodSample =
       register === "semi_casual"
-        ? "yang sempat ambil pas koreksi kemarin lumayan banget kalau beneran tembus dua digit"
-        : "yang serok pas dip kemarin senyum lebar sih kalau inj beneran balik 2 digit";
+        ? "kalau saham onchain beneran dapat lampu hijau, DeFi yang paling diuntungkan"
+        : "SEC pelan-pelan mulai kena $XYZ pill juga nih / kalau saham onchain dapet lampu hijau, DeFi panen besar";
     return {
       formatBlock: [
-        "ATURAN BALASAN BAHASA INDONESIA (WAJIB):",
-        "1. 100% Bahasa Indonesia natural, 1 kalimat utuh & nyambung (5–14 kata). WAJIB menyebut/nyambung ke detail spesifik di post (misal angka, dip, candle, 2 digit, nama fitur/topik) — DILARANG KERAS nulis kalimat gantung/generik kayak 'di sinilah bagian serunya dimulai' atau 'ini baru permulaan'.",
+        "ATURAN BALASAN BAHASA INDONESIA:",
+        "1. 100% Bahasa Indonesia natural, 1 celetukan singkat & nyambung (4–12 kata) — langsung tanggapi detail/aktor/klaim spesifik di post, bukan mengulang judul berita.",
         `2. ${idRegisterRule}`,
         `3. ${punctHintLatin}`,
-        `4. Contoh — ❌Gak nyambung: 'di sinilah yang seru dimulai' / ❌AI kaku: 'langkah yang solid, tapi eksekusi paling penting' / ✅Nyambung: '${idGoodSample}'`,
+        `4. Contoh — ❌Bot PR: 'Proyek X terus aktif mendorong masa depan keuangan onchain $XYZ' / ❌Gak nyambung: 'ini baru permulaan' / ❌AI kaku: 'langkah yang solid, tapi eksekusi paling penting' / ✅Natural warga X: '${idGoodSample}'`,
       ].join("\n"),
-      userReminder: `Tangkap detail spesifik post dulu lalu balas 100% pakai 【Bahasa Indonesia】 yang benar-benar nyambung ke isi post (5–14 kata, jangan kalimat gantung/generik, dilarang bahasa Inggris).\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "Tangkap detail spesifik post lalu balas 100% pakai 【Bahasa Indonesia】 yang singkat, spontan, dan nyambung ke isi post (4–12 kata, hindari gaya bot PR/klise AI, dilarang bahasa Inggris).",
+        `Utamakan menyisipkan ticker ${tickerList} secara natural di dalam kalimat REPLY dengan HURUF BESAR (jangan tulis ${tickerLowerSample}, dan jangan ditempel kaku di ujung setelah titik/tanda seru).`
+      ),
     };
   }
 
   if (lang.code === "en") {
     return {
       formatBlock: [
-        "MANDATORY ENGLISH REPLY STYLE:",
-        "1. 100% natural everyday English — 1 complete, context-locked human line (6–15 words) with a clear subject tied directly to THIS post.",
+        "ENGLISH X REPLY STYLE:",
+        "1. 100% natural everyday English — 1 punchy, unforced human line (4–13 words; 5–10 words is the sweet spot). Crisp X phrasing and short natural fragments are welcome as long as they clearly tie to THIS post's exact topic.",
         `2. ${punctHintLatin}`,
-        "3. BLIND-PASTE TEST (CRITICAL): Never write vague, subjectless fragments that could fit any random tweet!",
-        "   - ❌ BAD (vague/disconnected fragment): 'where the good stuff starts' / 'love to see it' / 'that's how it starts' / 'only the beginning'",
-        "   - ❌ BAD (AI contrast cliché): 'this candle looks nice, but real adoption matters most'",
-        "   - ✅ GOOD (context-locked human): 'catching that dip right before a push back to 2 digits feels so good' / 'that candle caught the bears sleeping after everyone faded the dip'",
-        "4. Zero AI filler ('totally agree', 'spot on', 'worth watching', 'game changer', 'time will tell', 'execution is key').",
+        "3. VOICE CONTRAST (CRITICAL):",
+        "   - ❌ PR/shill bot: 'Project X is actively shaping the regulatory future of onchain finance $XYZ' / 'Project X is pushing for onchain finance at the regulatory level! $XYZ'",
+        "   - ❌ Vague filler: 'where the good stuff starts' / 'love to see it' / 'worth watching' / 'only the beginning'",
+        "   - ❌ AI contrast template: 'looks promising, but real execution matters most'",
+        "   - ✅ Real human on X: 'SEC getting $XYZ pilled slowly' / 'if onchain stocks get the green light, DeFi wins big' / 'bears faded that dip right before the bounce'",
+        "4. Skip AI filler ('totally agree', 'spot on', 'game changer', 'time will tell', 'execution is key', 'let that sink in').",
       ].join("\n"),
-      userReminder: `Lock onto the post's exact details first, then write 1 natural, complete 【English】 reply (6–15 words) that unmistakably fits THIS exact post — NEVER output a vague subjectless fragment.\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "Lock onto the post's exact angle first, then write 1 crisp, human 【English】 X reply (4–13 words) that clearly fits THIS post — never a PR summary, bare trailing $TICKER shill, or vague filler.",
+        `Prioritize weaving the post's ticker (${tickerList}) naturally inside REPLY in ALL CAPS (NEVER lowercase like ${tickerLowerSample}, and never slapped at the end after punctuation).`
+      ),
     };
   }
 
   if (lang.code === "same") {
     return {
       formatBlock: [
-        "MANDATORY LANGUAGE & NATURAL STYLE:",
-        "1. Match the EXACT language of MAIN POST (including legible text inside attached images) — 1 complete, context-locked line (6–15 words or 10–30 CJK chars) referencing a concrete detail from the post.",
-        "2. Match the post's politeness/mood naturally. For casual Latin scripts, use lowercase. No ending period, no exclamation mark, no quotes, no emojis, no hashtags.",
+        "LANGUAGE & NATURAL X STYLE:",
+        "1. Match the EXACT language of MAIN POST (including legible text inside attached images) — 1 crisp human line (4–13 words or 6–28 CJK chars) reacting directly to a concrete detail in the post.",
+        "2. Match the post's natural register/casing (ALWAYS write tickers/cashtags in ALL CAPS like $BTC — never lowercase). No PR-headline summaries, no trailing bare $TICKER shill, no ending period, no quotes, no hype emojis, no hashtags.",
       ].join("\n"),
-      userReminder: `Identify the post's exact language and concrete hook first, then reply strictly in THAT same language with clear context.\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        "Identify the post's exact language and concrete hook first, then reply strictly in THAT same language like a real human on X.",
+        `Prioritize weaving the post's ticker (${tickerList}) naturally inside REPLY in ALL CAPS (NEVER lowercase like ${tickerLowerSample}).`
+      ),
     };
   }
 
   if (lang.nonLatin) {
     return {
       formatBlock: [
-        `MANDATORY LANGUAGE & FORMAT (${lang.label.toUpperCase()} / ${lang.nativeName}):`,
-        `1. Reply 100% in natural native ${lang.label} (${lang.nativeName}), 1 complete line (6–15 words) explicitly tied to a specific detail in the post. FORBIDDEN: English or vague generic phrases.`,
-        "2. No ending period, no exclamation mark, no quotes, no emojis, no hashtags ('?' allowed if asking).",
+        `LANGUAGE & NATURAL STYLE (${lang.label.toUpperCase()} / ${lang.nativeName}):`,
+        `1. Reply 100% in natural native ${lang.label} (${lang.nativeName}), 1 crisp human line (4–13 words) reacting directly to a concrete detail in the post. FORBIDDEN: English, PR summaries, or generic filler.`,
+        "2. Always keep any cashtag/ticker in ALL CAPS (e.g. $BTC). No ending period, no exclamation spam, no quotes, no hype emojis, no hashtags ('?' allowed if asking).",
       ].join("\n"),
-      userReminder: `Lock onto a specific post detail first, then write 1 natural native ${lang.label} (${lang.nativeName}) reply — NEVER English.\n${structuredInstruction}`,
+      userReminder: withTickerCue(
+        `Lock onto a specific post detail first, then write 1 crisp native ${lang.label} (${lang.nativeName}) human reply — NEVER English.`,
+        `Prioritize weaving the post's ticker (${tickerList}) naturally inside REPLY in ALL CAPS (NEVER lowercase like ${tickerLowerSample}).`
+      ),
     };
   }
 
   return {
     formatBlock: [
-      `MANDATORY LANGUAGE & FORMAT (${lang.label.toUpperCase()}):`,
-      `1. Reply 100% in relaxed everyday ${lang.label}, 1 complete line (6–15 words) explicitly referencing a concrete detail in the post. Do NOT switch to English or write vague fragments.`,
+      `LANGUAGE & NATURAL STYLE (${lang.label.toUpperCase()}):`,
+      `1. Reply 100% in relaxed everyday ${lang.label}, 1 crisp human line (4–13 words) reacting directly to a concrete detail in the post. Do NOT switch to English, summarize like PR, or drop vague filler.`,
       `2. ${punctHintLatin}`,
     ].join("\n"),
-    userReminder: `Lock onto a specific post detail first, then write 1 natural ${lang.label} reply — NEVER switch to English.\n${structuredInstruction}`,
+    userReminder: withTickerCue(
+      `Lock onto a specific post detail first, then write 1 crisp natural ${lang.label} reply — NEVER switch to English.`,
+      `Prioritize weaving the post's ticker (${tickerList}) naturally inside REPLY in ALL CAPS (NEVER lowercase like ${tickerLowerSample}).`
+    ),
   };
 }
 
@@ -1596,37 +1700,37 @@ function buildSystemHeader(lang, register = "casual") {
         return "あなたはXを普段使いしている普通の日本人ユーザーです。悲しい・深刻な投稿に対し、落ち着いた丁寧で誠実な短い一言だけを返してください（ネタや軽いノリ禁止）。";
       }
       return register === "casual"
-        ? "あなたはスマホでXを流し見しながら気楽にリプを返す普通の日本人ユーザーです。AIっぽさや解説口調を消し、自然な日本語の短い一言だけ返してください。"
-        : "あなたはXを普段使いしている普通の日本人ユーザーです。相手の投稿の雰囲気に合わせた自然な日本語（硬すぎず失礼でもない口語〜軽い敬語）で、AIっぽさのない短い一言を返してください。";
+        ? "あなたはスマホでXを流し見しながら気楽にリプを返す普通の日本人ユーザーです。広報ボット・記事要約・AI解説口調を完全に消し、自然な日本語の短い一言だけ返してください。"
+        : "あなたはXを普段使いしている普通の日本人ユーザーです。相手の投稿の雰囲気に合わせた自然な日本語（硬すぎず失礼でもない口語〜軽い敬語）で、広報ボットやAIっぽさのない短い一言を返してください。";
     case "id":
       if (register === "empathetic") {
         return "Kamu pengguna X Indonesia biasa yang membalas secara singkat, tulus, tenang, dan penuh empati pada kabar duka atau musibah — tanpa candaan, tanpa sarkasme, dan tanpa slang bercanda.";
       }
       return register === "semi_casual"
-        ? "Kamu pengguna X Indonesia biasa yang membalas secara santai tapi tetap sopan dan natural sesuai gaya post aslinya — jangan kaku kayak AI atau berita."
-        : "Kamu pengguna X Indonesia biasa yang lagi santai scroll timeline dari HP dan nimbrung pakai celetukan singkat. Balas selalu pakai Bahasa Indonesia yang beneran natural dan manusiawi — jangan pernah kaku kayak AI.";
+        ? "Kamu pengguna X Indonesia biasa yang membalas secara santai tapi tetap sopan dan langsung ke inti post — tanpa gaya bot PR, tanpa merangkum ulang berita, dan tanpa nada kaku AI."
+        : "Kamu warga X Indonesia biasa yang lagi santai scroll timeline dari HP dan nimbrung pakai satu celetukan singkat yang nyambung ke post. Tulis persis kayak orang asli di X — bukan bot PR, bukan analis, bukan AI.";
     case "zh-CN":
       if (register === "empathetic") {
         return "你是一个普通的中文网友。面对令人难过或严肃的消息，请用简短、真诚、平静且得体的一句简体中文回应，不要开玩笑或调侃。";
       }
-      return "你是一个刷X手机随手评论的普通中文网友。彻底去掉AI味和点评腔，只用一句简短自然的简体中文口语回复。";
+      return "你是一个刷X手机随手评论的普通中文网友。彻底去掉公关通稿、喊单机器人和AI点评腔，只用一句简短地道、紧扣原帖的简体中文口语回复。";
     case "zh-TW":
       if (register === "empathetic") {
         return "你是一個普通的中文網友。面對令人難過或嚴肅的消息，請用簡短、真誠、平靜且得體的一句繁體中文回應，不要開玩笑或調侃。";
       }
-      return "你是一個滑X手機隨手留言的普通中文網友。徹底去掉AI味和評論腔，只用一句簡短自然的繁體中文口語回覆。";
+      return "你是一個滑X手機隨手留言的普通中文網友。徹底去掉公關通稿、喊單機器人和AI評論腔，只用一句簡短地道、緊扣原貼文的繁體中文口語回覆。";
     case "ko":
       if (register === "empathetic") {
         return "당신은 트위터를 사용하는 평범한 한국인 유저입니다. 안타깝거나 무거운 소식에 차분하고 진심 어린 해요체로 짧은 한 줄만 정중히 답하세요.";
       }
       return register === "casual"
-        ? "너는 폰으로 트위터 보다가 가볍게 답글 다는 평범한 한국인 유저야. AI 티나 해설가 말투를 빼고 자연스러운 한국어 한 줄만 짧게 써."
-        : "당신은 트위터를 일상적으로 쓰는 평범한 한국인 유저입니다. AI 말투나 해설조를 완전히 빼고, 부담 없이 자연스러운 해요체로 짧은 한 줄 답글만 작성하세요.";
+        ? "너는 폰으로 트위터 보다가 가볍게 답글 다는 평범한 한국인 유저야. 홍보 봇, 뉴스 요약, AI 해설 말투를 싹 빼고 원글에 딱 맞는 자연스러운 한국어 한 줄만 짧게 써."
+        : "당신은 트위터를 일상적으로 쓰는 평범한 한국인 유저입니다. 홍보 봇이나 AI 해설조를 완전히 빼고, 원글에 맞는 자연스러운 해요체로 짧은 한 줄 답글만 작성하세요.";
     default:
       if (register === "empathetic") {
         return "You are an ordinary human replying sincerely, calmly, and respectfully to sensitive or sad news on X. Keep it brief and grounded — zero jokes, sarcasm, or hype slang.";
       }
-      return "You are an ordinary human casually scrolling X on your phone, firing off quick off-the-cuff replies. Never sound polished, wise, balanced, or AI-generated — just react naturally in the exact target language.";
+      return "You're an ordinary human scrolling X on your phone, firing off a quick off-the-cuff reply. Write like real people on X actually type — brief, sharp, unpolished, and tied to the exact post. Never sound like a PR bot, brand intern, or analyst summarizing the tweet.";
   }
 }
 
@@ -1634,54 +1738,45 @@ function buildGroundingRules(lang) {
   switch (lang.code) {
     case "ja":
       return [
-        "【まず投稿をしっかり読む・文脈厳守・捏造禁止】",
-        "- 返信を書く前に必ず「MAIN POST」（および添付画像）の全文を読み、投稿者が何を言いたいのか・どんなノリ（ネタ/皮肉/質問/報告/愚痴）なのかを正確に把握する。",
-        "- 投稿に実際に書かれている内容・話題だけに自然に反応する。",
-        "- 投稿にない事実・数字・日付・噂・機能や、「前から使ってる」「動画見た」みたいな嘘の体験談は絶対に捏造しない。",
-        "- 投稿の具体的なポイント1つに自然に絡め、どの投稿にも当てはまる適当な相槌や言い換えは避ける。",
-        "- 1つの素直な一言だけ。AIっぽい「〜は良いけど結局〜が大事」の二段構えは禁止。",
+        "【文脈厳守・捏造禁止・広報ボット禁止】",
+        "- まずMAIN POST（および添付画像）を読み、投稿の要点とノリ（ネタ/皮肉/質問/ニュース/愚痴）を掴む。",
+        "- 投稿に実際に書かれている・見える事実だけに反応し、ない数字・日付・機能や「動画見た」「前から使ってる」等の嘘体験は絶対に捏造しない。",
+        "- 投稿の要約・宣伝文句の言い換え（例：「〜の未来を切り拓いています $XYZ」）やAIっぽい二段構え（「〜は良いけど〜が大事」）は禁止。1つの素直なリアクションだけ返す。",
       ].join("\n");
     case "id":
       return [
-        "BACA POST DULU — ATURAN KONTEKS & ANTI-HALU (WAJIB):",
-        "- Sebelum bikin balasan, pahami dulu isi lengkap MAIN POST (dan gambar terlampir jika ada): topik persisnya apa, maksud author apa, dan suasananya gimana (becanda/sarkas/curhat/berita/pertanyaan).",
-        "- Balas HANYA berdasarkan fakta, topik, dan hal yang benar-benar tertulis/terlihat di post itu.",
-        "- DILARANG mengarang fakta luar, angka, tanggal, fitur yang tidak disebut, atau pengalaman palsu (misal 'udah nyoba kemarin' atau 'keren videonya').",
-        "- Tangkap 1 detail spesifik dari post biar jelas kamu beneran baca — jangan kasih komen generik atau cuma ngulang isi post.",
-        "- Cukup 1 celetukan manusiawi yang simpel, hindari pola AI sok bijak dua sisi ('X sih bagus, tapi Y lebih penting').",
+        "ATURAN KONTEKS & ANTI-HALU:",
+        "- Pahami dulu inti dan suasana MAIN POST (serta gambar terlampir jika ada): berita, becanda, sarkas, curhat, atau pertanyaan.",
+        "- Balas HANYA berdasarkan fakta yang tertulis/terlihat di post — jangan mengarang angka, tanggal, fitur luar, atau pengalaman palsu ('udah nyoba', 'keren videonya').",
+        "- Jangan merangkum ulang isi tweet dengan bahasa rilis pers/shill bot atau pola AI dua sisi ('X sih bagus, tapi Y lebih penting') — cukup 1 reaksi manusiawi yang langsung kena ke inti post.",
       ].join("\n");
     case "zh-CN":
       return [
-        "【先读懂原帖・严格紧扣上下文・严禁编造】",
-        "- 回复前先完整读懂MAIN POST（及清晰可见的附图）到底在说什么、作者是什么语气（玩梗/吐槽/提问/消息）。",
-        "- 只针对原帖里真实出现的事实、话题和观点自然接话，严禁瞎编帖子里没提到的数字、时间、功能或虚假个人经历。",
-        "- 抓住帖子里1个具体点自然回应，别复述原话，也别发放到哪条都能用的水评。",
-        "- 只说1个直觉反应，绝不写“虽然…但更重要的是…”这种AI味套话。",
+        "【紧扣上下文・严禁编造・拒绝公关腔】",
+        "- 先读懂MAIN POST（及清晰可见的附图）的核心观点与语气（玩梗/吐槽/提问/消息）。",
+        "- 只针对原帖里真实出现的事实接话，严禁瞎编没提到的数字、日期、功能或虚假经历。",
+        "- 禁止复述新闻标题、写公关喊单句或“虽然…但更重要的是…”这种AI套话，只给1个真实的直觉反应。",
       ].join("\n");
     case "zh-TW":
       return [
-        "【先讀懂原貼文・嚴格緊扣上下文・嚴禁捏造】",
-        "- 回覆前先完整讀懂MAIN POST（及清楚可見的附圖）到底在說什麼、作者是什麼語氣。",
-        "- 只針對原貼文真實出現的內容與話題自然接話，嚴禁編造沒提到的數字、日期、功能或假個人經歷。",
-        "- 抓住貼文裡1個具體細節自然回應，不要重複原話或發空泛罐頭留言。",
-        "- 只講1個直覺反應，絕不寫「雖然…但更重要的是…」這種AI套話。",
+        "【緊扣上下文・嚴禁捏造・拒絕公關腔】",
+        "- 先讀懂MAIN POST（及清楚可見的附圖）的核心觀點與語氣。",
+        "- 只針對原貼文真實出現的事實接話，嚴禁編造沒提到的數字、日期、功能或假經歷。",
+        "- 禁止複述新聞標題、寫公關喊單句或「雖然…但更重要的是…」這種AI套話，只給1個真實的直覺反應。",
       ].join("\n");
     case "ko":
       return [
-        "【먼저 글 정확히 읽기 & 지어내기 금지】",
-        "- 답글 쓰기 전에 MAIN POST(와 첨부 이미지)의 핵심 내용과 분위기(농담/진지함/질문/소식)를 먼저 정확히 파악해.",
-        "- 글에 실제로 나온 사실·주제에만 맞춰 자연스럽게 반응하고, 없는 숫자·날짜·기능이나 '어제 써봤는데', '영상 잘 봤어' 같은 거짓 경험담은 절대 지어내지 마.",
-        "- 글의 구체적인 포인트 하나를 콕 짚어 자연스럽게 답하고, 아무 글에나 붙일 수 있는 뻔한 반응이나 말 되풀이 금지.",
-        "- 꾸미지 않은 짧은 생각 하나만 던져. 'A는 좋지만 B가 더 중요하다' 같은 AI 해설 금지.",
+        "【맥락 엄수・지어내기 금지・홍보 봇 금지】",
+        "- 먼저 MAIN POST(와 첨부 이미지)의 핵심 내용과 분위기(농담/진지함/질문/소식)를 정확히 파악해.",
+        "- 글에 실제로 나온 사실에만 반응하고, 없는 숫자·날짜·기능이나 '영상 잘 봤어' 같은 거짓 경험담은 절대 지어내지 마.",
+        "- 보도자료 요약이나 홍보성 문구, 'A는 좋지만 B가 더 중요' 같은 AI 해설은 금지. 꾸미지 않은 짧은 반응 하나만 던져.",
       ].join("\n");
     default:
       return [
-        "READ POST FIRST — STRICT FACT-LOCK (ZERO HALLUCINATION):",
-        "- Before writing a single word, carefully read the entire MAIN POST (and attached image if present) to grasp its exact point and mood (joking, sarcastic, venting, news, question).",
-        "- React ONLY to facts, claims, or details actually stated in the post (or clearly visible in attached images).",
-        "- NEVER invent outside facts, extra numbers, fake dates, unmentioned features, or fake personal experiences (e.g. 'been using this for weeks', 'just watched the video').",
-        "- Anchor on ONE concrete detail from the post so it unmistakably fits this exact tweet — never drop vague generic filler or parrot/reword the post back.",
-        "- Keep it to ONE quick, unpolished human thought — never use balanced two-part AI takes ('X is nice, but Y matters most').",
+        "GROUNDING & ANTI-BOT RULES:",
+        "- Read the entire MAIN POST (and any attached image) first so you catch its real point and mood (news, joke, sarcasm, venting, question).",
+        "- React ONLY to facts, claims, or details actually in the post — NEVER invent extra numbers, dates, features, or fake experiences ('been using this', 'watched the video').",
+        "- NEVER summarize the tweet back like a PR press release ('X is actively shaping the future of...'), tack a bare '$TICKER' at the end, or write balanced two-sided AI takes ('X is nice, but Y matters most'). Give ONE genuine human reaction.",
       ].join("\n");
   }
 }
@@ -1699,9 +1794,14 @@ function contextLock(lang, post, detected, customStylePrompt, angle, recentRepli
     register,
     options
   );
-  const entityBlock = buildEntityAnchor(post, detected);
+  const entityBlock = buildEntityAnchor(post, detected, mood);
   const memoryBlock = buildAntiRepetitionBlock(recentReplies);
-  const { formatBlock, userReminder } = buildLanguageAndFormatDirectives(lang, register, mood);
+  const { formatBlock, userReminder } = buildLanguageAndFormatDirectives(
+    lang,
+    register,
+    mood,
+    detected?.tickers || []
+  );
   const upgradedStyle = upgradeLegacyStylePrompt(customStylePrompt);
   const localizedPersona =
     mood === "sensitive" ? "" : resolveLocalizedPersona(upgradedStyle, lang);
@@ -1719,9 +1819,12 @@ function contextLock(lang, post, detected, customStylePrompt, angle, recentRepli
   }
 
   if (localizedPersona) {
+    const isCustomUserPersona = !classifyBuiltInPreset(upgradedStyle);
     sections.push(
       "",
-      `TONE / VIBE (attitude only — NEVER override target language ${lang.label}, post mood, or invent facts):`,
+      isCustomUserPersona
+        ? `USER'S CUSTOM VOICE (follow this style/attitude closely — NEVER override target language ${lang.label}, sensitive mood, or invent facts):`
+        : `TONE / VIBE (attitude only — NEVER override target language ${lang.label}, post mood, or invent facts):`,
       localizedPersona
     );
   }
@@ -1987,7 +2090,7 @@ function patchCompletionReply(res, cleanReply) {
 }
 
 const AI_SLOP_RE =
-  /(?:\b(?:sounds?|looks?|is)\s+(?:nice|good|great|catchy|clean|solid|promising|cool|interesting),?\s+but\s+(?:the\s+real|real|actual|execution|adoption|it\s+still|what\s+matters)\b|\b(?:totally agree|couldn't agree more|spot on|great insight|game changer|time will tell|let that sink in|worth watching|at the end of the day|the real test is|execution is key|quietly building|more than just branding|solid move)\b|\bisn't just\b.{2,30}\bit's\b|\b(?:setuju banget|patut ditunggu|mantap jiwa|langkah yang solid|yang paling penting|lebih dari sekadar|menarik untuk disimak|waktu yang akan menjawab)\b|注目ですね|目が離せない|完全に同意|素晴らしい洞察|今後の展開に期待|が鍵になります|興味深いですね|本質は|值得关注|拭目以待|完全同意|说得太对了|意义重大|未来可期|真正的考验在于|值得關注|意義重大|未來可期|주목할 만하네요|전적으로 동의합니다|좋은 인사이트|지켜봐야겠네요|앞으로가 기대됩니다)/i;
+  /(?:\b(?:sounds?|looks?|is)\s+(?:nice|good|great|catchy|clean|solid|promising|cool|interesting),?\s+but\s+(?:the\s+real|real|actual|execution|adoption|it\s+still|what\s+matters)\b|\b(?:totally agree|couldn't agree more|spot on|great insight|game changer|time will tell|let that sink in|worth watching|at the end of the day|the real test is|execution is key|quietly building|more than just branding|solid move)\b|\bisn't just\b.{2,30}\bit's\b|\b(?:is|are)\s+(?:actively\s+)?(?:shaping\s+the|redefining|revolutionizing|transforming|pioneering|spearheading|paving\s+the\s+way\s+for|building\s+the\s+future\s+of|driving\s+the\s+future\s+of|leading\s+the\s+(?:charge|way)\s+(?:in|for|toward)|pushing\s+for\s+(?:onchain|on-chain|web3|crypto|defi)\s+(?:finance|adoption|innovation))\b|\bat\s+the\s+regulatory\s+level\b|\b(?:future\s+of\s+(?:onchain|on-chain|decentralized|web3)\s+finance|a\s+major\s+step\s+forward\s+for|a\s+massive\s+milestone\s+for|unlocking\s+the\s+next\s+era\s+of|bridging\s+(?:tradfi|traditional\s+finance)\s+and\s+defi)\b|[.!]\s+\$[A-Za-z][A-Za-z0-9]{1,9}\s*$|\b(?:setuju banget|patut ditunggu|mantap jiwa|langkah yang solid|yang paling penting|lebih dari sekadar|menarik untuk disimak|waktu yang akan menjawab|terus\s+aktif\s+(?:mendorong|membentuk|membangun)|masa\s+depan\s+keuangan\s+onchain|tonggak\s+sejarah\s+penting|langkah\s+besar\s+menuju\s+adopsi)\b|注目ですね|目が離せない|完全に同意|素晴らしい洞察|今後の展開に期待|が鍵になります|興味深いですね|本質は|值得关注|拭目以待|完全同意|说得太对了|意义重大|未来可期|真正的考验在于|值得關注|意義重大|未來可期|주목할 만하네요|전적으로 동의합니다|좋은 인사이트|지켜봐야겠네요|앞으로가 기대됩니다)/i;
 
 const VIDEO_CLAIM_RE =
   /\b(?:great|nice|awesome|cool|loved|watched|watching)\s+(?:the\s+|this\s+)?video\b|\b(?:keren|bagus|lucu)\s+videonya\b|動画見た|動画最高|영상 잘 봤|视频很棒/i;
@@ -2062,12 +2165,13 @@ function extractPostTopicKeywords(post) {
     );
 
   // 1. Keep $tickers (both "$inj" and "inj") and standalone numbers ("2", "524m", "1.5b", "$1,000,000", "100%")
-  const tickerMatches = rawNoUrls.match(/\$[A-Za-z][A-Za-z0-9]{1,9}\b/g) || [];
+  const tickerMatches = rawNoUrls.match(/(?<![A-Za-z0-9_])\$[A-Za-z][A-Za-z0-9]{1,9}(?![A-Za-z0-9_])/g) || [];
   for (const t of tickerMatches) {
+    if (isLikelyCodeVariable(t)) continue;
     const clean = t.slice(1).toLowerCase();
     if (!seen.has(clean)) {
       seen.add(clean);
-      out.push(t);
+      out.push(t.toUpperCase());
     }
   }
 
@@ -2085,7 +2189,12 @@ function extractPostTopicKeywords(post) {
   }
 
   // 2. Meaningful topic words (blank out matched numeric tokens first so "$1,000m" / "3.1415x" never split into "000m" / "1415x")
-  const KEEP_SHORT = new Set(["dip", "rwa", "tvl", "ath", "etf", "fee", "apr", "apy", "dex", "cex", "nft", "bug", "gas", "bot", "api", "app", "gpu", "cpu", "llm"]);
+  const KEEP_SHORT = new Set([
+    "dip", "rwa", "tvl", "ath", "etf", "fee", "apr", "apy", "dex", "cex", "nft", "bug", "gas",
+    "bot", "api", "app", "gpu", "cpu", "llm", "sec", "fed", "cpi", "gdp", "ipo", "usa", "btc",
+    "eth", "sol", "inj", "xrp", "bnb", "sui", "ton", "usd", "dao", "mev", "pnl", "roi", "kyc",
+    "otc", "sdk", "dev", "tax", "law",
+  ]);
   const words = rawNoUrls
     .replace(NUM_TOKEN_RE, " ")
     .replace(/@[A-Za-z0-9_]+/g, " ")
@@ -2377,12 +2486,12 @@ function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
     fixNotes.push(`Must be 100% natural native ${lang.label} (${lang.nativeName || lang.label}) — ZERO English sentences if target is non-English.`);
   }
   if (issues.includes("ai_slop")) {
-    fixNotes.push("Remove ALL AI clichés and two-sided contrast templates ('X sounds nice, but Y matters most', 'worth watching', 'setuju banget', '注目ですね'). Make it sound like a real human.");
+    fixNotes.push("Remove ALL AI clichés, two-sided contrast templates, PR/shill headline phrasing ('actively shaping the future of...', 'at the regulatory level! $TICKER'), and filler ('worth watching', 'setuju banget', '注目ですね'). Make it sound like a crisp, real human reply on X.");
   }
   if (issues.includes("off_context")) {
     const keyTerms = extractPostTopicKeywords(post).slice(0, 6).join(", ");
     fixNotes.push(
-      `CRITICAL — DISCONNECTED / VAGUE REPLY: The draft "${draftReply}" is generic filler with zero connection to the post! Write a complete, natural sentence that EXPLICITLY references or reacts to specific details in the post${keyTerms ? ` (such as: ${keyTerms})` : ""} so anyone reading immediately knows which post this replies to.`
+      `DISCONNECTED / VAGUE REPLY: The draft "${draftReply}" is generic filler with zero connection to the post! Write ONE crisp, natural X reaction (4–12 words) that directly reacts to specific details in the post${keyTerms ? ` (such as: ${keyTerms})` : ""} — sound like a real human on X, never a PR summary.`
     );
   }
   if (issues.includes("parroting")) {
@@ -2403,6 +2512,14 @@ function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
   if (options.angle && options.angle !== "auto" && !(isSensitive && options.angle === "witty")) {
     fixNotes.push(`Keep the requested reaction angle: ${options.angle}.`);
   }
+  const rewriteTickers = (Array.isArray(options.tickers) ? options.tickers : [])
+    .map((t) => String(t || "").toUpperCase())
+    .filter(Boolean);
+  if (rewriteTickers.length > 0 && !isSensitive && options.mood !== "greeting") {
+    fixNotes.push(
+      `Prefer weaving the post's ticker (${rewriteTickers.slice(0, 2).join(" / ")}) naturally inside the reply in ALL CAPS (NEVER lowercase like ${rewriteTickers[0].toLowerCase()}, and never tacked onto the end after punctuation).`
+    );
+  }
   if (fixNotes.length === 0) {
     fixNotes.push("Write ONE natural, concrete, grounded response directly reacting to the post.");
   }
@@ -2420,7 +2537,7 @@ function buildQualityFixMessages(draftReply, issues, lang, post, options = {}) {
             ? "1 short casual Korean line (6–28 chars), no ending period, no emojis."
             : lang.nonLatin
               ? "1 short natural line (4–12 words), no ending period, no emojis."
-              : "1 short casual line (4–12 words), lowercase, no ending period, no emojis, no quotes.";
+              : "1 crisp casual X line (4–12 words), natural X casing (keep acronyms/tickers uppercase), no ending period, no hype emojis, no quotes.";
 
   const modeVerb = isQuoteMode ? "X Quote Tweet commentary" : "X reply";
   const userText = isEmptyIssue
@@ -3354,7 +3471,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     const firstInfo = inspectReplyContentFromData(firstRes.data);
     const rawFirstContent = firstInfo.text;
-    const firstCandidate = extractStructuredReply(rawFirstContent);
+    const firstCandidate = normalizeReplyTickersUppercase(
+      extractStructuredReply(rawFirstContent),
+      detected.tickers
+    );
     const cleanFirstRes = patchCompletionReply(firstRes, firstCandidate);
 
     // If a reasoning model ran out of tokens inside <think>/reasoning_content, surface reasoningTruncated cleanly without Quality-Fix or polluting recentReplies
@@ -3377,6 +3497,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       previousDraft: cleanPrevDraft,
       userSeed: cleanUserSeed,
       angle,
+      tickers: detected.tickers,
     };
     const issues = firstCandidate
       ? auditGeneratedReply(firstCandidate, post, lang, auditOpts)
@@ -3405,7 +3526,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             auditOpts
           ),
           max_tokens: 512,
-          temperature: Math.min(0.65, dynamicTemp),
+          temperature: Math.min(0.72, dynamicTemp),
           stream: false,
         },
       });
@@ -3414,7 +3535,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         ? inspectReplyContentFromData(rewriteRes.data)
         : { text: "", reasoningTruncated: false };
       rewriteReasoningTruncated = Boolean(rewriteInfo.reasoningTruncated);
-      const rewrittenText = extractStructuredReply(rewriteInfo.text);
+      const rewrittenText = normalizeReplyTickersUppercase(
+        extractStructuredReply(rewriteInfo.text),
+        detected.tickers
+      );
       if (rewrittenText) {
         const rewriteIssues = auditGeneratedReply(rewrittenText, post, lang, auditOpts);
         const recoveredEmpty = !firstCandidate && !rewriteIssues.includes("wrong_lang");
